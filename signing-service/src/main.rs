@@ -68,6 +68,16 @@ struct RotateOwnerRequest {
     reason: String,
     signing_pubkey_b64: String,
     signature_b64: String,
+    /// Directive binding (cap#188 lockstep): the keyring version this
+    /// rotation supersedes and its creation witness, both covered by the
+    /// signed directive bytes. Optional only so a pre-binding caller
+    /// receives the actionable error below instead of an opaque JSON
+    /// deserialization rejection - the same shape as cap's public body
+    /// (cap routes/orgs.rs `RotateOrgOwnerRequest`).
+    #[serde(default)]
+    base_keyring_version: Option<i64>,
+    #[serde(default)]
+    base_keyring_created_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -454,6 +464,20 @@ async fn rotate_owner(
     if req.reason.trim().is_empty() {
         return Err(AppError(anyhow!("rotation reason is required")));
     }
+    // Pre-binding gate (cap#188 lockstep): the directive must bind the
+    // superseded keyring. Checked before any decode, store read, or
+    // signature work so a pre-binding caller gets the actionable wording,
+    // mirroring cap's public-route gate.
+    let (base_keyring_version, base_keyring_created_at) =
+        match (req.base_keyring_version, req.base_keyring_created_at) {
+            (Some(version), Some(created_at)) => (version, created_at),
+            _ => {
+                return Err(AppError(anyhow!(
+                    "owner rotation directive must bind the current keyring version \
+                     (base_keyring_version and base_keyring_created_at are required)"
+                )));
+            }
+        };
     let owner_store = state
         .owner_store
         .as_ref()
@@ -474,10 +498,12 @@ async fn rotate_owner(
         )));
     }
     let signature = decode_signature_b64("signature_b64", &req.signature_b64)?;
-    let directive = recovery_directive_bytes(
+    let directive = owner_rotation_directive_bytes(
         req.org_id,
-        &signing_pubkey,
-        &replacement,
+        &signing_pubkey.to_bytes(),
+        &replacement.to_bytes(),
+        base_keyring_version,
+        base_keyring_created_at,
         req.signed_at,
         &req.reason,
     );
@@ -503,21 +529,33 @@ fn rotation_authority_is_current_or_replay(
     signer.to_bytes() == current.to_bytes() || replacement.to_bytes() == current.to_bytes()
 }
 
-fn recovery_directive_bytes(
+fn owner_rotation_directive_bytes(
     org_id: Uuid,
-    revoked_pubkey: &VerifyingKey,
-    replacement_pubkey: &VerifyingKey,
+    revoked_pubkey: &[u8; 32],
+    replacement_pubkey: &[u8; 32],
+    base_keyring_version: i64,
+    base_keyring_created_at: DateTime<Utc>,
     signed_at: DateTime<Utc>,
     reason: &str,
 ) -> Vec<u8> {
-    let revoked = revoked_pubkey.to_bytes();
-    let replacement = replacement_pubkey.to_bytes();
+    // cap#188 lockstep: byte-for-byte cap's owner_rotation_directive_bytes
+    // (enclava-common crypto.rs) - the same parameter shape, the 8-record
+    // v2 contract over the shared CE-v1 frame, purpose
+    // enclava-recovery-v2. cap's golden vectors pin the exact bytes; any
+    // drift fails those vectors, not production.
+    let base_keyring_created_at = base_keyring_created_at.to_rfc3339();
+    let base_keyring_version = base_keyring_version.to_string();
     let signed_at = signed_at.to_rfc3339();
     ce_v1_bytes(&[
-        ("purpose", b"enclava-recovery-v1"),
+        ("purpose", b"enclava-recovery-v2"),
         ("org_id", org_id.as_bytes().as_slice()),
-        ("revoked_pubkey", &revoked),
-        ("replacement_pubkey", &replacement),
+        ("revoked_pubkey", revoked_pubkey),
+        ("replacement_pubkey", replacement_pubkey),
+        ("base_keyring_version", base_keyring_version.as_bytes()),
+        (
+            "base_keyring_created_at",
+            base_keyring_created_at.as_bytes(),
+        ),
         ("signed_at", signed_at.as_bytes()),
         ("reason", reason.as_bytes()),
     ])
@@ -578,25 +616,343 @@ impl IntoResponse for AppError {
 mod tests {
     use super::*;
     use axum::body::Body;
+    use chrono::TimeZone;
     use ed25519_dalek::{Signer, SigningKey};
 
     #[test]
-    fn recovery_directive_signature_round_trips() {
+    fn owner_rotation_directive_v2_golden_vector() {
+        // cap#188 lockstep, party 1: the pinned 308-byte known-answer vector
+        // copied verbatim from cap enclava-common crypto.rs
+        // `owner_rotation_directive_v2_golden_vector` (cap main 0c249381).
+        // The signing service re-derives these bytes to verify
+        // rotate-owner signatures; any drift between the repos must fail
+        // here instead of at deploy time.
+        let org_id = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        let created_at = Utc.with_ymd_and_hms(2026, 8, 12, 11, 0, 0).unwrap();
+        let at = Utc.with_ymd_and_hms(2026, 8, 12, 12, 0, 0).unwrap();
+        let bytes = owner_rotation_directive_bytes(
+            org_id,
+            &[0x11; 32],
+            &[0x22; 32],
+            7,
+            created_at,
+            at,
+            "routine",
+        );
+        assert_eq!(
+            hex::encode(&bytes),
+            "0007707572706f736500000013656e636c6176612d7265636f766572792d763200066f72675f696400000010\
+             11111111111111111111111111111111000e7265766f6b65645f7075626b6579000000201111111111111111\
+             11111111111111111111111111111111111111111111111100127265706c6163656d656e745f7075626b6579\
+             0000002022222222222222222222222222222222222222222222222222222222222222220014626173655f6b\
+             657972696e675f76657273696f6e00000001370017626173655f6b657972696e675f637265617465645f6174\
+             00000019323032362d30382d31325431313a30303a30302b30303a303000097369676e65645f617400000019\
+             323032362d30382d31325431323a30303a30302b30303a30300006726561736f6e00000007726f7574696e65"
+                .replace(char::is_whitespace, "")
+        );
+        assert_eq!(bytes.len(), 308);
+    }
+
+    #[test]
+    fn owner_rotation_directive_v2_golden_vector_fractional_witness() {
+        // The fractional-witness vector (318 bytes): pins that sub-second
+        // precision formats as chrono's default to_rfc3339 (`.123456789`),
+        // copied verbatim from cap crypto.rs
+        // `owner_rotation_directive_v2_golden_vector_fractional_witness`.
+        let org_id = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        let created_at = Utc
+            .with_ymd_and_hms(2026, 8, 12, 11, 0, 0)
+            .unwrap()
+            .checked_add_signed(chrono::Duration::nanoseconds(123_456_789))
+            .unwrap();
+        let at = Utc.with_ymd_and_hms(2026, 8, 12, 12, 0, 0).unwrap();
+        let bytes = owner_rotation_directive_bytes(
+            org_id,
+            &[0x11; 32],
+            &[0x22; 32],
+            7,
+            created_at,
+            at,
+            "routine",
+        );
+        assert_eq!(
+            hex::encode(&bytes),
+            "0007707572706f736500000013656e636c6176612d7265636f766572792d763200066f72675f696400000010\
+             11111111111111111111111111111111000e7265766f6b65645f7075626b6579000000201111111111111111\
+             11111111111111111111111111111111111111111111111100127265706c6163656d656e745f7075626b6579\
+             0000002022222222222222222222222222222222222222222222222222222222222222220014626173655f6b\
+             657972696e675f76657273696f6e00000001370017626173655f6b657972696e675f637265617465645f6174\
+             00000023323032362d30382d31325431313a30303a30302e3132333435363738392b30303a30300009736967\
+             6e65645f617400000019323032362d30382d31325431323a30303a30302b30303a30300006726561736f6e\
+             00000007726f7574696e65"
+                .replace(char::is_whitespace, "")
+        );
+        // 308 + the extra 10 characters of ".123456789".
+        assert_eq!(bytes.len(), 318);
+    }
+
+    fn test_state() -> (AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OwnerStore::open(dir.path().join("owners.sqlite3")).unwrap();
+        (
+            AppState {
+                key_material: None,
+                owner_store: Some(Arc::new(store)),
+                genpolicy: GenpolicyConfig::from_env(),
+                template_sha256: hex::encode([0u8; 32]),
+                auth: Arc::new(ServiceAuth {
+                    token_hashes: Vec::new(),
+                }),
+            },
+            dir,
+        )
+    }
+
+    fn v2_rotate_request(
+        org_id: Uuid,
+        current: &SigningKey,
+        replacement: &VerifyingKey,
+        base_keyring_version: i64,
+        base_keyring_created_at: DateTime<Utc>,
+        directive: Vec<u8>,
+    ) -> RotateOwnerRequest {
+        let signature = current.sign(&directive);
+        RotateOwnerRequest {
+            org_id,
+            replacement_owner_pubkey_b64: B64.encode(replacement.to_bytes()),
+            signed_at: DateTime::parse_from_rfc3339("2026-08-12T12:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            reason: "routine".to_string(),
+            signing_pubkey_b64: B64.encode(current.verifying_key().to_bytes()),
+            signature_b64: B64.encode(signature.to_bytes()),
+            base_keyring_version: Some(base_keyring_version),
+            base_keyring_created_at: Some(base_keyring_created_at),
+        }
+    }
+
+    fn v1_directive_bytes(
+        org_id: Uuid,
+        revoked_pubkey: &VerifyingKey,
+        replacement_pubkey: &VerifyingKey,
+        signed_at: DateTime<Utc>,
+        reason: &str,
+    ) -> Vec<u8> {
+        // The pre-#188 six-record form, kept ONLY as the negative-test
+        // fixture: a directive signed over these bytes must be rejected.
+        let revoked = revoked_pubkey.to_bytes();
+        let replacement = replacement_pubkey.to_bytes();
+        let signed_at = signed_at.to_rfc3339();
+        ce_v1_bytes(&[
+            ("purpose", b"enclava-recovery-v1"),
+            ("org_id", org_id.as_bytes().as_slice()),
+            ("revoked_pubkey", &revoked),
+            ("replacement_pubkey", &replacement),
+            ("signed_at", signed_at.as_bytes()),
+            ("reason", reason.as_bytes()),
+        ])
+    }
+
+    fn bootstrapped_rotation_fixture() -> (
+        AppState,
+        tempfile::TempDir,
+        SigningKey,
+        VerifyingKey,
+        Uuid,
+        DateTime<Utc>,
+    ) {
+        let (state, dir) = test_state();
         let org_id = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
         let current = SigningKey::from_bytes(&[0x11; 32]);
         let replacement = SigningKey::from_bytes(&[0x22; 32]).verifying_key();
-        let signed_at = DateTime::parse_from_rfc3339("2026-04-01T12:00:00Z")
+        let now = DateTime::parse_from_rfc3339("2026-04-01T12:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let bytes = recovery_directive_bytes(
+        state
+            .owner_store
+            .as_ref()
+            .unwrap()
+            .bootstrap_owner(org_id, current.verifying_key(), now)
+            .unwrap();
+        (state, dir, current, replacement, org_id, now)
+    }
+
+    #[tokio::test]
+    async fn rotate_owner_v2_round_trip_rotates_the_store() {
+        let (state, _dir, current, replacement, org_id, now) = bootstrapped_rotation_fixture();
+        let directive = owner_rotation_directive_bytes(
+            org_id,
+            &current.verifying_key().to_bytes(),
+            &replacement.to_bytes(),
+            7,
+            now,
+            DateTime::parse_from_rfc3339("2026-08-12T12:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            "routine",
+        );
+        let req = v2_rotate_request(org_id, &current, &replacement, 7, now, directive);
+        let response = rotate_owner(State(state.clone()), Json(req))
+            .await
+            .map_err(|e| e.0.to_string())
+            .unwrap();
+        assert_eq!(response.0.org_id, org_id);
+        assert_eq!(response.0.version, 2);
+        assert_eq!(
+            response.0.owner_pubkey_fingerprint,
+            hex::encode(replacement.to_bytes())
+        );
+        let after = state
+            .owner_store
+            .as_ref()
+            .unwrap()
+            .require_owner(org_id)
+            .unwrap();
+        assert_eq!(after.owner_pubkey, replacement);
+    }
+
+    #[tokio::test]
+    async fn rotate_owner_rejects_a_v1_directive() {
+        // The #188 weakness stays closed: a directive signed over the old
+        // six-record form (no binding pair) is a signature failure even
+        // though the request itself carries the pair.
+        let (state, _dir, current, replacement, org_id, now) = bootstrapped_rotation_fixture();
+        let signed_at = DateTime::parse_from_rfc3339("2026-08-12T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let v1 = v1_directive_bytes(
             org_id,
             &current.verifying_key(),
             &replacement,
             signed_at,
-            "routine owner rotation",
+            "routine",
         );
-        let signature = current.sign(&bytes);
-        current.verifying_key().verify(&bytes, &signature).unwrap();
+        let req = v2_rotate_request(org_id, &current, &replacement, 7, now, v1);
+        let error = rotate_owner(State(state), Json(req))
+            .await
+            .expect_err("a v1-signed directive must not verify");
+        let message = error.0.to_string();
+        assert!(
+            message.contains("owner rotation signature verification failed"),
+            "the v1 rejection must be the signature error, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rotate_owner_rejects_a_wrong_binding_pair() {
+        // The derivation must use the REQUEST's own fields, so a signature
+        // over different binding bytes cannot verify: a wrong version and
+        // an off-by-one-microsecond witness each fail.
+        let (state, _dir, current, replacement, org_id, now) = bootstrapped_rotation_fixture();
+        let at = DateTime::parse_from_rfc3339("2026-08-12T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let directive = owner_rotation_directive_bytes(
+            org_id,
+            &current.verifying_key().to_bytes(),
+            &replacement.to_bytes(),
+            7,
+            now,
+            at,
+            "routine",
+        );
+
+        let wrong_version =
+            v2_rotate_request(org_id, &current, &replacement, 8, now, directive.clone());
+        let error = rotate_owner(State(state.clone()), Json(wrong_version))
+            .await
+            .expect_err("a signature over version 7 must not verify against version 8");
+        assert!(
+            error
+                .0
+                .to_string()
+                .contains("owner rotation signature verification failed"),
+            "the wrong-version rejection must be the signature error, got: {}",
+            error.0
+        );
+
+        let off_witness = now + chrono::Duration::microseconds(1);
+        let wrong_witness =
+            v2_rotate_request(org_id, &current, &replacement, 7, off_witness, directive);
+        let error = rotate_owner(State(state), Json(wrong_witness))
+            .await
+            .expect_err("a one-microsecond-off witness must not verify");
+        assert!(
+            error
+                .0
+                .to_string()
+                .contains("owner rotation signature verification failed"),
+            "the off-witness rejection must be the signature error, got: {}",
+            error.0
+        );
+    }
+
+    #[tokio::test]
+    async fn rotate_owner_requires_the_binding_pair_before_any_signature_work() {
+        // C2: a pre-binding caller gets the actionable wording, before any
+        // decode, store read, or signature work - including when the
+        // pubkeys are malformed (the C2 error, not a decode error).
+        let (state, _dir, current, replacement, org_id, now) = bootstrapped_rotation_fixture();
+        let at = DateTime::parse_from_rfc3339("2026-08-12T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let directive = owner_rotation_directive_bytes(
+            org_id,
+            &current.verifying_key().to_bytes(),
+            &replacement.to_bytes(),
+            7,
+            now,
+            at,
+            "routine",
+        );
+
+        let mut neither =
+            v2_rotate_request(org_id, &current, &replacement, 7, now, directive.clone());
+        neither.base_keyring_version = None;
+        neither.base_keyring_created_at = None;
+        neither.signing_pubkey_b64 = "!!not base64!!".to_string();
+        let error = rotate_owner(State(state.clone()), Json(neither))
+            .await
+            .expect_err("a request without the pair must be rejected");
+        let message = error.0.to_string();
+        assert!(
+            message.contains("base_keyring_version and base_keyring_created_at are required"),
+            "the missing-fields error must carry the cap wording, got: {message}"
+        );
+        assert!(
+            !message.contains("decoding signing_pubkey_b64"),
+            "the gate must fire before the pubkey decode, got: {message}"
+        );
+
+        let mut only_version =
+            v2_rotate_request(org_id, &current, &replacement, 7, now, directive.clone());
+        only_version.base_keyring_created_at = None;
+        let error = rotate_owner(State(state.clone()), Json(only_version))
+            .await
+            .expect_err("a half-present pair must be rejected");
+        assert!(
+            error
+                .0
+                .to_string()
+                .contains("base_keyring_version and base_keyring_created_at are required"),
+            "a half-present pair must get the same wording, got: {}",
+            error.0
+        );
+
+        let mut only_created_at =
+            v2_rotate_request(org_id, &current, &replacement, 7, now, directive);
+        only_created_at.base_keyring_version = None;
+        let error = rotate_owner(State(state), Json(only_created_at))
+            .await
+            .expect_err("a half-present pair must be rejected");
+        assert!(
+            error
+                .0
+                .to_string()
+                .contains("base_keyring_version and base_keyring_created_at are required"),
+            "a half-present pair must get the same wording, got: {}",
+            error.0
+        );
     }
 
     #[test]
