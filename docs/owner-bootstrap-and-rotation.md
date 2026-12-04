@@ -30,14 +30,19 @@ already bootstrapped org.
 ## Rotation
 
 Owner rotation is not an API-admin operation. `POST /rotate-owner` accepts a
-current-owner-signed recovery directive before replacing the active owner key.
-The D11 signing input is:
+current-owner-signed rotation directive before replacing the active owner key.
+The D11 signing input is the v2 contract (cap#188 lockstep, party 1): the
+directive binds the superseded keyring version and its creation witness, so a
+directive cannot be replayed across a keyring version boundary. The records,
+in order, over the shared CE-v1 frame:
 
 ```text
-("purpose","enclava-recovery-v1")
+("purpose","enclava-recovery-v2")
 ("org_id", uuid_16B)
 ("revoked_pubkey", current_owner_pubkey_32B)
 ("replacement_pubkey", replacement_owner_pubkey_32B)
+("base_keyring_version", decimal_utf8)
+("base_keyring_created_at", rfc3339_utf8)
 ("signed_at", rfc3339_utf8)
 ("reason", reason_utf8)
 ```
@@ -51,10 +56,19 @@ Request:
   "signed_at": "2026-04-01T12:00:00Z",
   "reason": "routine owner rotation",
   "signing_pubkey_b64": "<base64 current owner public key>",
-  "signature_b64": "<base64 Ed25519 signature over CE-v1 directive bytes>"
+  "signature_b64": "<base64 Ed25519 signature over CE-v1 directive bytes>",
+  "base_keyring_version": 7,
+  "base_keyring_created_at": "2026-08-12T11:00:00Z"
 }
 ```
 
+`base_keyring_version` and `base_keyring_created_at` are required: a request
+without the pair is rejected before any decode, store read, or signature work
+with `owner rotation directive must bind the current keyring version
+(base_keyring_version and base_keyring_created_at are required)`. The pair is
+`Option` in the wire type only so that pre-binding callers receive this
+actionable error instead of an opaque JSON deserialization rejection — the
+same shape as cap's public route.
 Threshold-of-owners and recovery-contact rotation are still external workflow
 work. The service-side primitive is durable and signature-checked, but v1 local
 tests cover a single current-owner signature only.
