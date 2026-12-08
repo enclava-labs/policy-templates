@@ -216,8 +216,12 @@ pub struct GenpolicyConfig {
     /// reach the caller (PR #21's invariant). Arithmetic: a 49.2 s first
     /// run (the worst observed on dev) leaves 55.8 s for a re-run of the
     /// same cost — 98.4 s, inside 105 s. No re-run receives a slice larger
-    /// than this, however many the iteration bound allows. The
-    /// non-discovery path never reads it. Injected so tests can shrink it.
+    /// than this, however many the iteration bound allows. Must exceed
+    /// `total_budget` (production: 105 s > 90 s): a smaller cap would pull
+    /// the deadline back behind a first run that legitimately used the
+    /// budget, and the re-run would fail at once with a misleading
+    /// near-zero elapsed time. The non-discovery path never reads it.
+    /// Injected so tests can shrink it.
     pub discovery_request_cap: std::time::Duration,
 }
 
@@ -390,6 +394,10 @@ impl GenpolicyConfig {
         log_encryption: Option<&LogEncryptionConfig>,
         supports_pod_supplemental_groups: bool,
     ) -> Result<GeneratedAgentPolicy> {
+        debug_assert!(
+            self.discovery_request_cap >= self.total_budget,
+            "discovery_request_cap must exceed total_budget (production: 105 s > 90 s)"
+        );
         let semaphore = self.permits();
         let invocation = self.build_invocation_with_log_encryption(descriptor, log_encryption)?;
         let dir = tempfile::tempdir().context("creating genpolicy work dir")?;
@@ -6495,19 +6503,21 @@ exit 101
 
     #[test]
     fn residual_t3a_the_rerun_gets_the_request_cap_and_a_stall_fails_inside_it() {
-        // (T3a, D2) budget 1800 ms, cap 2100 ms (production's 90 s -> 105 s
-        // at 1/50). The first run consumes X = 984 ms (the dev worst,
-        // 49.2 s, at 1/50) and yields the class; the re-run stalls. It
-        // therefore gets cap - X = 1116 ms (55.8 s at scale) and is killed
-        // at start + cap, with the attempt and the elapsed time named
-        // (ADDENDUM 1). Without the cap the re-run would be killed at
-        // start + budget = 1800 ms (RED: a 300 ms window).
-        let budget = std::time::Duration::from_millis(1800);
+        // (T3a, D2) budget 9 s, cap 10.5 s (production's 90 s -> 105 s at
+        // 1/10). The first run consumes X = 4.92 s (the dev worst, 49.2 s,
+        // at 1/10) and yields the class; the re-run stalls. It therefore
+        // gets cap - X = 5.58 s (55.8 s at scale) and is killed at start +
+        // cap, with the attempt and the elapsed time named (ADDENDUM 1).
+        // Without the cap the re-run would be killed at start + budget =
+        // 9 s (RED: a 1.5 s window). Not scaled smaller: a shared runner
+        // can stall for seconds mid-test (CI run 47975262541), and the
+        // first run must still finish inside the pre-delta budget.
+        let budget = std::time::Duration::from_millis(9000);
         let cap = budget + budget / 6;
         let work = tempfile::tempdir().unwrap();
         let witness = work.path().display().to_string();
         let arms = format!(
-            "  1) sleep 0.984; printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  *) sleep 5;;",
+            "  1) sleep 4.92; printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  *) sleep 30;;",
             guest_pull_class_fixture(27)
         );
         let binary = write_fake_genpolicy(work.path(), &numbered_fake_body(&witness, &arms));
@@ -6543,7 +6553,7 @@ exit 101
             "the re-run ran on start + cap, not start + budget: elapsed {elapsed:?}, cap {cap:?}"
         );
         assert!(
-            elapsed < cap + std::time::Duration::from_millis(1500),
+            elapsed < cap + std::time::Duration::from_millis(3000),
             "never past start + cap (+ kill latency): elapsed {elapsed:?}"
         );
     }
@@ -6587,13 +6597,15 @@ exit 101
         // delta arms do not sleep on purpose: on a slow or contended
         // runner a timed first run eats the slice the third run needs just
         // to be recorded (CI run 47975262541), and the timings are the
-        // clock-free half's job, not this one's.
-        let budget = Duration::from_millis(1800);
+        // clock-free half's job, not this one's. Budget and cap sit at
+        // production's 1/10 so a multi-second runner stall still leaves
+        // the third run a recorded slice.
+        let budget = Duration::from_millis(9000);
         let cap = budget + budget / 6;
         let work = tempfile::tempdir().unwrap();
         let witness = work.path().display().to_string();
         let arms = format!(
-            "  1) printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  2) printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  *) sleep 5;;",
+            "  1) printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  2) printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  *) sleep 30;;",
             guest_pull_class_fixture(27),
             guest_pull_class_fixture(55)
         );
