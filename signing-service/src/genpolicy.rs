@@ -6582,14 +6582,18 @@ exit 101
         }
 
         // The same through the loop, with real children: two deltas ([27],
-        // then [55]), then a stall — the third run is killed by that ONE
-        // deadline after both deltas were unioned.
+        // then [55]) arriving at once, then a stall — the third run is
+        // killed by that ONE deadline after both deltas were unioned. The
+        // delta arms do not sleep on purpose: on a slow or contended
+        // runner a timed first run eats the slice the third run needs just
+        // to be recorded (CI run 47975262541), and the timings are the
+        // clock-free half's job, not this one's.
         let budget = Duration::from_millis(1800);
         let cap = budget + budget / 6;
         let work = tempfile::tempdir().unwrap();
         let witness = work.path().display().to_string();
         let arms = format!(
-            "  1) sleep 0.3; printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  2) sleep 0.3; printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  *) sleep 5;;",
+            "  1) printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  2) printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  *) sleep 5;;",
             guest_pull_class_fixture(27),
             guest_pull_class_fixture(55)
         );
