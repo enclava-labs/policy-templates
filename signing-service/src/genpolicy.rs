@@ -207,6 +207,22 @@ pub struct GenpolicyConfig {
     /// attributable timeout error to reach the caller. Injected so tests
     /// can shrink it.
     pub total_budget: std::time::Duration,
+    /// Request-level ceiling for the genpolicy step once guest-pull group
+    /// DISCOVERY has patched the manifest (the loop's union branch): the
+    /// deadline becomes `start + discovery_request_cap` instead of
+    /// `start + total_budget`, so a cold first run cannot starve its
+    /// re-run. 105 s keeps 15 s under cap's 120 s signing client timeout
+    /// for the rest of /sign and for the attributable timeout error to
+    /// reach the caller (PR #21's invariant). Arithmetic: a 49.2 s first
+    /// run (the worst observed on dev) leaves 55.8 s for a re-run of the
+    /// same cost — 98.4 s, inside 105 s. No re-run receives a slice larger
+    /// than this, however many the iteration bound allows. Must exceed
+    /// `total_budget` (production: 105 s > 90 s): a smaller cap would pull
+    /// the deadline back behind a first run that legitimately used the
+    /// budget, and the re-run would fail at once with a misleading
+    /// near-zero elapsed time. The non-discovery path never reads it.
+    /// Injected so tests can shrink it.
+    pub discovery_request_cap: std::time::Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,6 +262,7 @@ impl GenpolicyConfig {
             rules_path: PathBuf::from(rules_path),
             settings_dir,
             total_budget: DEFAULT_GENPOLICY_TOTAL_BUDGET,
+            discovery_request_cap: DEFAULT_DISCOVERY_REQUEST_CAP,
             max_concurrent: DEFAULT_GENPOLICY_MAX_CONCURRENT,
         }
     }
@@ -367,13 +384,20 @@ impl GenpolicyConfig {
     /// policy is final. When the descriptor already DECLARES groups, or
     /// the caller did not declare the capability, a guest-pull failure
     /// returns the typed GuestPullGroupsError instead of any retry.
-    /// Every run — first and retries — stays inside the ONE total budget.
+    /// Every run — first and retries — shares ONE request deadline measured
+    /// from the same start: `total_budget` until discovery first patches the
+    /// manifest, then `discovery_request_cap`; never a fresh slice per
+    /// re-run.
     pub async fn run_with_pod_group_discovery(
         &self,
         descriptor: &DeploymentDescriptor,
         log_encryption: Option<&LogEncryptionConfig>,
         supports_pod_supplemental_groups: bool,
     ) -> Result<GeneratedAgentPolicy> {
+        debug_assert!(
+            self.discovery_request_cap >= self.total_budget,
+            "discovery_request_cap must exceed total_budget (production: 105 s > 90 s)"
+        );
         let semaphore = self.permits();
         let invocation = self.build_invocation_with_log_encryption(descriptor, log_encryption)?;
         let dir = tempfile::tempdir().context("creating genpolicy work dir")?;
@@ -414,8 +438,15 @@ impl GenpolicyConfig {
         };
         let max_runs = list_len("containers") + list_len("initContainers") + 1;
 
-        // The total budget is ONE deadline shared by every run.
-        let deadline = tokio::time::Instant::now() + self.total_budget;
+        // ONE request deadline shared by every run, never a fresh slice
+        // per re-run: `total_budget` from the start until discovery first
+        // patches the manifest, then `discovery_request_cap` from the SAME
+        // start (policy-templates#23: a cold first run of ~49 s used to
+        // leave its re-run the ~41 s remainder of the 90 s, and starve it).
+        let started = tokio::time::Instant::now();
+        let mut deadline =
+            discovery_deadline(started, self.total_budget, self.discovery_request_cap, 0);
+        let mut deltas_unioned = 0usize;
         let mut working_manifest = invocation.manifest_yaml.clone();
         let mut effective_groups: Option<Vec<i64>> = None;
         let mut runs = 0usize;
@@ -435,7 +466,7 @@ impl GenpolicyConfig {
                 break output;
             }
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if !stderr.contains("guest_pull is enabled for container") {
+            if !stderr.contains(GUEST_PULL_CLASS_MARKER) {
                 // Not the guest-pull class: today's error path, unchanged.
                 break output;
             }
@@ -471,6 +502,16 @@ impl GenpolicyConfig {
             let (patched, effective) = union_pod_supplemental_groups(&working_manifest, &delta)?;
             working_manifest = patched;
             effective_groups = Some(effective);
+            // Discovery produced a delta: the request's deadline is now
+            // `start + discovery_request_cap`. No re-run receives more than
+            // that, however many the iteration bound allows.
+            deltas_unioned += 1;
+            deadline = discovery_deadline(
+                started,
+                self.total_budget,
+                self.discovery_request_cap,
+                deltas_unioned,
+            );
             std::fs::write(&manifest_path, &working_manifest)
                 .with_context(|| format!("writing {}", manifest_path.display()))?;
         };
@@ -519,6 +560,31 @@ impl std::fmt::Display for GuestPullGroupsError {
     }
 }
 impl std::error::Error for GuestPullGroupsError {}
+
+/// The marker genpolicy prints (exit 1) when it refuses to generate a
+/// policy for a guest-pulled container whose image-derived groups the pod
+/// does not declare. ONE const for every decision that keys on the class:
+/// the discovery loop's classification and `run_genpolicy`'s skip of the
+/// anonymous-registry attempt (policy-templates#23) — they cannot drift.
+const GUEST_PULL_CLASS_MARKER: &str = "guest_pull is enabled for container";
+
+/// The request deadline for a discovery run (policy-templates#23):
+/// `start + total_budget` until discovery has unioned its first delta,
+/// then `start + discovery_request_cap` — from the SAME start, whatever
+/// the run number: no re-run receives a fresh slice, and none a slice
+/// larger than the cap.
+fn discovery_deadline(
+    started: tokio::time::Instant,
+    total_budget: std::time::Duration,
+    discovery_request_cap: std::time::Duration,
+    deltas_unioned: usize,
+) -> tokio::time::Instant {
+    if deltas_unioned == 0 {
+        started + total_budget
+    } else {
+        started + discovery_request_cap
+    }
+}
 
 /// STRICT parse of genpolicy's recommendation delta line
 /// (`supplementalGroups: [a, b]`, integers only, 1..=32 entries). Anything
@@ -662,6 +728,11 @@ fn normalize_guest_memory_mount_propagation(policy_text: &str) -> Result<String>
 
 /// The production genpolicy budget (see `GenpolicyConfig::total_budget`).
 pub const DEFAULT_GENPOLICY_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// The production discovery request cap (see
+/// `GenpolicyConfig::discovery_request_cap`): 15 s under cap's 120 s
+/// signing client timeout.
+pub const DEFAULT_DISCOVERY_REQUEST_CAP: std::time::Duration = std::time::Duration::from_secs(105);
 
 /// The production concurrency cap (see `GenpolicyConfig::max_concurrent`).
 pub const DEFAULT_GENPOLICY_MAX_CONCURRENT: usize = 2;
@@ -1328,6 +1399,13 @@ async fn attempt_genpolicy(
 /// Run genpolicy — attempt 1 with the configured environment, attempt 2
 /// with the anonymous-registry auth env on non-success — under one TOTAL
 /// budget for both attempts, never blocking a runtime worker.
+///
+/// The one exception (policy-templates#23): a guest-pull class failure.
+/// The class is emitted by the rules evaluation AFTER a successful
+/// image-config read, so attempt 1's auth already worked and the
+/// anonymous-registry retry cannot change the outcome (it reproduces the
+/// class byte for byte). Attempt 2 is skipped for that class alone; every
+/// other failure keeps today's two-attempt semantics.
 async fn run_genpolicy(
     binary: &Path,
     args: &[String],
@@ -1360,6 +1438,14 @@ async fn run_genpolicy(
     )
     .await?;
     if output.status.success() {
+        return Ok(output);
+    }
+    if String::from_utf8_lossy(&output.stderr).contains(GUEST_PULL_CLASS_MARKER) {
+        // ONE INFO line, the class named, no stderr contents.
+        tracing::info!(
+            class = "guest_pull",
+            "genpolicy attempt 1 failed with the guest-pull class; the anonymous-registry attempt cannot change it and is skipped"
+        );
         return Ok(output);
     }
 
@@ -3278,6 +3364,7 @@ exit 101
             rules_path: PathBuf::from("/etc/enclava/genpolicy/rules.rego"),
             settings_dir: Some(PathBuf::from("/etc/enclava/genpolicy")),
             total_budget: std::time::Duration::from_secs(30),
+            discovery_request_cap: DEFAULT_DISCOVERY_REQUEST_CAP,
             max_concurrent: 2,
         };
         let invocation = config.build_invocation(&fixed_descriptor()).unwrap();
@@ -3462,6 +3549,7 @@ exit 101
             rules_path: PathBuf::from("/etc/enclava/genpolicy/rules.rego"),
             settings_dir: Some(PathBuf::from("/etc/enclava/genpolicy")),
             total_budget: std::time::Duration::from_secs(30),
+            discovery_request_cap: DEFAULT_DISCOVERY_REQUEST_CAP,
             max_concurrent: 2,
         };
         let descriptor = small_descriptor();
@@ -3534,6 +3622,7 @@ exit 101
             rules_path: PathBuf::from("/etc/enclava/genpolicy/rules.rego"),
             settings_dir: Some(PathBuf::from("/etc/enclava/genpolicy")),
             total_budget: std::time::Duration::from_secs(30),
+            discovery_request_cap: DEFAULT_DISCOVERY_REQUEST_CAP,
             max_concurrent: 2,
         };
         let invocation = config
@@ -3620,6 +3709,7 @@ exit 101
             rules_path: PathBuf::from("/etc/enclava/genpolicy/rules.rego"),
             settings_dir: None,
             total_budget: std::time::Duration::from_secs(30),
+            discovery_request_cap: DEFAULT_DISCOVERY_REQUEST_CAP,
             max_concurrent: 2,
         };
         let descriptor = duplicate_limits_descriptor();
@@ -4378,6 +4468,7 @@ exit 101
             rules_path: PathBuf::from("rules.rego"),
             settings_dir: None,
             total_budget: std::time::Duration::from_secs(30),
+            discovery_request_cap: DEFAULT_DISCOVERY_REQUEST_CAP,
             max_concurrent: 2,
         };
         assert!(config.require_pinned_version().is_err());
@@ -5689,6 +5780,8 @@ exit 101
             rules_path: PathBuf::from("/nonexistent/rules.rego"),
             settings_dir: None,
             total_budget: budget,
+            // Proportional to production (90 s -> 105 s).
+            discovery_request_cap: budget + budget / 6,
             max_concurrent: 2,
         }
     }
@@ -5743,9 +5836,11 @@ exit 101
             Some(vec![0, 6, 27]),
             "the response carries the effective pod-level list"
         );
-        assert_eq!(read_witness_u64(work.path(), "count"), 3);
+        // D1: attempt 1 fails with the class, the anonymous attempt is
+        // skipped, the re-run succeeds.
+        assert_eq!(read_witness_u64(work.path(), "count"), 2);
         let retry_manifest: serde_yaml::Value =
-            serde_yaml::from_str(&fs::read_to_string(work.path().join("seen-3.yaml")).unwrap())
+            serde_yaml::from_str(&fs::read_to_string(work.path().join("seen-2.yaml")).unwrap())
                 .unwrap();
         let pod_groups: Vec<i64> = retry_manifest
             .get("spec")
@@ -5814,9 +5909,9 @@ exit 101
             })
             .expect("both deltas discovered");
         assert_eq!(generated.pod_supplemental_groups, Some(vec![0, 6, 27, 55]));
-        assert_eq!(read_witness_u64(work.path(), "count"), 5);
+        assert_eq!(read_witness_u64(work.path(), "count"), 3);
         let final_manifest: serde_yaml::Value =
-            serde_yaml::from_str(&fs::read_to_string(work.path().join("seen-5.yaml")).unwrap())
+            serde_yaml::from_str(&fs::read_to_string(work.path().join("seen-3.yaml")).unwrap())
                 .unwrap();
         let pod_groups: Vec<i64> = final_manifest
             .get("spec")
@@ -5861,8 +5956,8 @@ exit 101
         );
         assert_eq!(
             read_witness_u64(work.path(), "count"),
-            2,
-            "two auth attempts only — no discovery run"
+            1,
+            "attempt 1 only — the guest-pull class skips the anonymous attempt (D1); no discovery run"
         );
     }
 
@@ -6076,8 +6171,8 @@ exit 101
         assert_eq!(typed.missing, vec![27]);
         assert_eq!(
             read_witness_u64(work.path(), "count"),
-            2,
-            "no discovery run"
+            1,
+            "attempt 1 only — the guest-pull class skips the anonymous attempt (D1); no discovery run"
         );
         // The mirror rendered the DECLARED list verbatim.
         let seen: serde_yaml::Value =
@@ -6146,15 +6241,19 @@ exit 101
                 "{label}: today's generic error, no typed repair: {rendered}"
             );
             assert!(error.downcast_ref::<GuestPullGroupsError>().is_none());
-            assert_eq!(read_witness_u64(work.path(), "count"), 2, "{label}: no discovery run");
+            assert_eq!(
+                read_witness_u64(work.path(), "count"),
+                1,
+                "{label}: no discovery run, no anonymous attempt"
+            );
         }
     }
 
     #[test]
     fn discovery_t7_the_budget_is_shared_across_discovery_runs() {
-        // (T7) A slow first run leaves the retry inside the SAME deadline:
-        // a stalling discovery retry is killed by the shared budget, not a
-        // fresh one.
+        // (T7) A slow first run leaves the retry inside the SAME request
+        // deadline — start + the discovery request cap (D2), never a fresh
+        // slice: a stalling discovery retry is killed by that deadline.
         let work = tempfile::tempdir().unwrap();
         let witness = work.path().display().to_string();
         let body = normalizer_fake_body(&witness, "false", "if [ -n \"$REGISTRY_AUTH_FILE\" ]; then printf \"%s\" \"ERROR: guest_pull is enabled for container 'web' using image 'ghcr.io/enclava-labs/debian-ssh-frp@sha256:c5e0f9f8'. The generated policy expects UID=10001, GID=10001, AdditionalGids={0, 6, 27, 10001}; containerd may not reproduce image-derived user/group values when image layers are pulled in the guest. Set explicit Kubernetes securityContext values, for example: securityContext: supplementalGroups: [27]\" >&2\necho >&2; exit 1; fi; sleep 0.8; printf \"%s\" \"ERROR: guest_pull is enabled for container 'web' using image 'ghcr.io/enclava-labs/debian-ssh-frp@sha256:c5e0f9f8'. The generated policy expects UID=10001, GID=10001, AdditionalGids={0, 6, 27, 10001}; containerd may not reproduce image-derived user/group values when image layers are pulled in the guest. Set explicit Kubernetes securityContext values, for example: securityContext: supplementalGroups: [27]\" >&2\necho >&2; exit 1");
@@ -6167,7 +6266,7 @@ exit 101
                     .run_with_pod_group_discovery(&fixed_descriptor(), None, true)
                     .await
             })
-            .expect_err("the stalling discovery retry is killed by the shared budget");
+            .expect_err("the stalling discovery retry is killed by the request deadline");
         let rendered = format!("{error:#}");
         assert!(
             rendered.contains("genpolicy timed out: attempt 1"),
@@ -6175,10 +6274,10 @@ exit 101
         );
         let elapsed = started.elapsed();
         assert!(
-            elapsed < std::time::Duration::from_millis(1800),
-            "total elapsed {elapsed:?} stays inside ~1.5x the 1200ms budget"
+            elapsed < std::time::Duration::from_millis(2000),
+            "total elapsed {elapsed:?} stays inside the 1400ms cap plus the 600ms kill-latency allowance the 1200ms budget had"
         );
-        assert_eq!(read_witness_u64(work.path(), "count"), 3);
+        assert_eq!(read_witness_u64(work.path(), "count"), 2);
     }
 
     #[test]
@@ -6218,5 +6317,364 @@ exit 101
         );
         assert_eq!(legacy.pod_supplemental_groups, None);
         assert_eq!(discovery.pod_supplemental_groups, None);
+    }
+
+    /// The real binary's stderr on the guest-pulled debian-ssh-frp image
+    /// (kata-tools 4.3.1, the Dockerfile pin), verbatim as recorded on
+    /// 2026-12-08 through the genpolicy-guest-pull skill's script: four
+    /// lines, 520 bytes, exit 1. A FIXTURE on purpose, not the production
+    /// const: if the const ever drifts from the binary's text, these
+    /// fakes keep the binary's words and the tests go RED.
+    const GUEST_PULL_CLASS_FIXTURE: &str = "ERROR: guest_pull is enabled for container 'web' using image 'ghcr.io/enclava-labs/debian-ssh-frp@sha256:c5e0f9f8912cca5727e45dd8a397de37a338282ec37a785ad4d7e6aef52edaff'. The generated policy expects UID=10001, GID=10001, AdditionalGids={0, 6, 27, 10001}; containerd may not reproduce image-derived user/group values when image layers are pulled in the guest. Set explicit Kubernetes securityContext values, for example:\nsecurityContext:\n  supplementalGroups: [27]\nSee docs/Limitations.md#guest-pulled-container-images.";
+
+    fn guest_pull_class_fixture(delta: i64) -> String {
+        GUEST_PULL_CLASS_FIXTURE.replacen("[27]", &format!("[{delta}]"), 1)
+    }
+
+    /// Shell body for the policy-templates#23 residual fakes: finds the
+    /// manifest, records the invocation under the witness dir (count,
+    /// auth mode + the auth file's contents, manifest snapshot), then
+    /// runs `arms` — a shell `case "$n" in ... esac` keyed on the
+    /// invocation number. Every arm exits; the fallthrough is exit 1.
+    fn numbered_fake_body(witness: &str, arms: &str) -> String {
+        format!(
+            concat!(
+                "#!/bin/sh\n",
+                "manifest=\n",
+                "prev=\n",
+                "for a in \"$@\"; do\n",
+                "  if [ \"$prev\" = \"-y\" ]; then manifest=\"$a\"; fi\n",
+                "  prev=\"$a\"\n",
+                "done\n",
+                "n=$(cat {witness}/count 2>/dev/null || echo 0); n=$((n+1)); echo $n > {witness}/count\n",
+                "if [ -n \"$REGISTRY_AUTH_FILE\" ]; then echo \"$n anonymous $(cat \"$REGISTRY_AUTH_FILE\" 2>/dev/null)\" >> {witness}/modes; else echo \"$n configured\" >> {witness}/modes; fi\n",
+                "cp \"$manifest\" {witness}/seen-$n.yaml\n",
+                "case \"$n\" in\n",
+                "{arms}\n",
+                "esac\n",
+                "exit 1\n"
+            ),
+            witness = witness,
+            arms = arms
+        )
+    }
+
+    fn read_witness_lines(work: &Path, name: &str) -> Vec<String> {
+        fs::read_to_string(work.join(name))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn pod_level_groups(work: &Path, seen: &str) -> Vec<i64> {
+        let manifest: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(work.join(seen)).unwrap()).unwrap();
+        manifest
+            .get("spec")
+            .and_then(|spec| spec.get("securityContext"))
+            .and_then(|s| s.get("supplementalGroups"))
+            .and_then(|v| v.as_sequence())
+            .expect("pod-level supplementalGroups")
+            .iter()
+            .filter_map(|v| v.as_i64())
+            .collect()
+    }
+
+    #[test]
+    fn residual_t1_guest_pull_class_skips_the_anonymous_attempt_and_the_rerun_succeeds() {
+        // (policy-templates#23 residual T1, D1) Invocation 1 fails with the
+        // verbatim guest-pull class carrying a parseable [27]; the loop
+        // unions it and the re-run succeeds: exactly TWO invocations, both
+        // under the configured auth — NO anonymous attempt — and the
+        // response carries the union.
+        let work = tempfile::tempdir().unwrap();
+        let witness = work.path().display().to_string();
+        let arms = format!(
+            // Like the real binary: the class reproduces under ANY auth mode
+            // until the pod declares the group.
+            "  *) if grep -q -- '- 27' \"$manifest\"; then echo \"NORMALIZER-POLICY-OK\"; cat {witness}/success-policy.txt; exit 0; fi; printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;",
+            guest_pull_class_fixture(27),
+            witness = witness
+        );
+        fs::write(
+            work.path().join("success-policy.txt"),
+            synthetic_memory_policy(),
+        )
+        .unwrap();
+        let binary = write_fake_genpolicy(work.path(), &numbered_fake_body(&witness, &arms));
+        let config = normalizer_config(binary, std::time::Duration::from_secs(30));
+        let generated = current_thread_runtime()
+            .block_on(async {
+                config
+                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true)
+                    .await
+            })
+            .expect("the discovery re-run succeeds");
+        assert!(generated.policy_text.contains("NORMALIZER-POLICY-OK"));
+        assert_eq!(
+            generated.pod_supplemental_groups,
+            Some(vec![0, 6, 27]),
+            "the fixture declares the union [0, 6, 27]"
+        );
+        assert_eq!(
+            read_witness_u64(work.path(), "count"),
+            2,
+            "attempt 1 + the re-run: NO anonymous attempt"
+        );
+        assert_eq!(
+            read_witness_lines(work.path(), "modes"),
+            vec!["1 configured", "2 configured"]
+        );
+        assert_eq!(pod_level_groups(work.path(), "seen-2.yaml"), vec![0, 6, 27]);
+    }
+
+    #[test]
+    fn residual_t2_non_class_failures_keep_both_attempts_and_the_anonymous_config() {
+        // (T2, D1) A NON-class failure keeps today's two-attempt semantics
+        // through the discovery entry point. Phase A: attempt 2 (anonymous)
+        // succeeds -> its policy, exactly two invocations, no discovery.
+        // Phase B: both attempts fail -> today's generic error, two
+        // invocations, no discovery run, no typed error.
+        let pull_error =
+            "ERROR: failed to authorize: failed to fetch anonymous token: pull access denied";
+        let work = tempfile::tempdir().unwrap();
+        let witness = work.path().display().to_string();
+        let arms = format!(
+            "  1) echo \"{pull_error}\" >&2; exit 1;;\n  *) echo \"NORMALIZER-POLICY-OK\"; cat {witness}/success-policy.txt; exit 0;;",
+            pull_error = pull_error,
+            witness = witness
+        );
+        fs::write(
+            work.path().join("success-policy.txt"),
+            synthetic_memory_policy(),
+        )
+        .unwrap();
+        let binary = write_fake_genpolicy(work.path(), &numbered_fake_body(&witness, &arms));
+        let config = normalizer_config(binary, std::time::Duration::from_secs(30));
+        let generated = current_thread_runtime()
+            .block_on(async {
+                config
+                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true)
+                    .await
+            })
+            .expect("attempt 2 with the anonymous config succeeds");
+        assert!(generated.policy_text.contains("NORMALIZER-POLICY-OK"));
+        assert_eq!(generated.pod_supplemental_groups, None, "no discovery ran");
+        assert_eq!(read_witness_u64(work.path(), "count"), 2);
+        assert_eq!(
+            read_witness_lines(work.path(), "modes"),
+            vec!["1 configured", "2 anonymous {\"auths\":{}}"],
+            "attempt 2 ran with the anonymous-registry config"
+        );
+
+        let work = tempfile::tempdir().unwrap();
+        let witness = work.path().display().to_string();
+        let arms = format!(
+            "  *) echo \"{pull_error}\" >&2; exit 1;;",
+            pull_error = pull_error
+        );
+        let binary = write_fake_genpolicy(work.path(), &numbered_fake_body(&witness, &arms));
+        let config = normalizer_config(binary, std::time::Duration::from_secs(30));
+        let error = current_thread_runtime()
+            .block_on(async {
+                config
+                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true)
+                    .await
+            })
+            .expect_err("both attempts fail: today's generic error");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("genpolicy failed with status"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("pull access denied"), "{rendered}");
+        assert!(error.downcast_ref::<GuestPullGroupsError>().is_none());
+        assert_eq!(
+            read_witness_u64(work.path(), "count"),
+            2,
+            "no discovery run"
+        );
+        assert_eq!(
+            read_witness_lines(work.path(), "modes"),
+            vec!["1 configured", "2 anonymous {\"auths\":{}}"]
+        );
+    }
+
+    #[test]
+    fn residual_t3a_the_rerun_gets_the_request_cap_and_a_stall_fails_inside_it() {
+        // (T3a, D2) budget 9 s, cap 10.5 s (production's 90 s -> 105 s at
+        // 1/10). The first run consumes X = 4.92 s (the dev worst, 49.2 s,
+        // at 1/10) and yields the class; the re-run stalls. It therefore
+        // gets cap - X = 5.58 s (55.8 s at scale) and is killed at start +
+        // cap, with the attempt and the elapsed time named (ADDENDUM 1).
+        // Without the cap the re-run would be killed at start + budget =
+        // 9 s (RED: a 1.5 s window). Not scaled smaller: a shared runner
+        // can stall for seconds mid-test (CI run 47975262541), and the
+        // first run must still finish inside the pre-delta budget.
+        let budget = std::time::Duration::from_millis(9000);
+        let cap = budget + budget / 6;
+        let work = tempfile::tempdir().unwrap();
+        let witness = work.path().display().to_string();
+        let arms = format!(
+            "  1) sleep 4.92; printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  *) sleep 30;;",
+            guest_pull_class_fixture(27)
+        );
+        let binary = write_fake_genpolicy(work.path(), &numbered_fake_body(&witness, &arms));
+        let config = normalizer_config(binary, budget);
+        assert_eq!(config.discovery_request_cap, cap);
+        let started = std::time::Instant::now();
+        let error = current_thread_runtime()
+            .block_on(async {
+                config
+                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true)
+                    .await
+            })
+            .expect_err("the stalling re-run is killed inside the cap");
+        let elapsed = started.elapsed();
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("genpolicy timed out: attempt 1"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("exceeded the total budget"), "{rendered}");
+        assert!(
+            rendered.contains("elapsed"),
+            "ADDENDUM 1 shape names the elapsed time: {rendered}"
+        );
+        assert_eq!(
+            read_witness_u64(work.path(), "count"),
+            2,
+            "the first run + the re-run"
+        );
+        assert_eq!(pod_level_groups(work.path(), "seen-2.yaml"), vec![0, 6, 27]);
+        assert!(
+            elapsed >= cap,
+            "the re-run ran on start + cap, not start + budget: elapsed {elapsed:?}, cap {cap:?}"
+        );
+        assert!(
+            elapsed < cap + std::time::Duration::from_millis(3000),
+            "never past start + cap (+ kill latency): elapsed {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn residual_t3b_the_deadline_arithmetic_pinned_exactly_across_two_reruns() {
+        // (T3b, D2) The arithmetic, with no clocks. Until a delta is
+        // unioned the deadline is start + budget. After ONE delta it is
+        // start + cap, so a first run that consumed X leaves the re-run
+        // exactly cap - X. After a SECOND delta (D = 2) it is STILL
+        // start + cap: never budget + cap, never a fresh cap per re-run —
+        // and so for every later re-run.
+        use std::time::Duration;
+        use tokio::time::Instant;
+        let start = Instant::from_std(std::time::Instant::now());
+        let budget = DEFAULT_GENPOLICY_TOTAL_BUDGET;
+        let cap = DEFAULT_DISCOVERY_REQUEST_CAP;
+        let first_run = Duration::from_millis(49_200);
+        assert_eq!(discovery_deadline(start, budget, cap, 0), start + budget);
+        let after_one = discovery_deadline(start, budget, cap, 1);
+        assert_eq!(after_one, start + cap);
+        assert_eq!(
+            after_one.saturating_duration_since(start + first_run),
+            Duration::from_millis(55_800),
+            "a 49.2 s first run leaves the re-run exactly 55.8 s"
+        );
+        for deltas in [2usize, 3, 5, 40] {
+            let deadline = discovery_deadline(start, budget, cap, deltas);
+            assert_eq!(deadline, start + cap, "{deltas} deltas: still start + cap");
+            assert_ne!(deadline, start + budget + cap);
+            assert_ne!(
+                deadline,
+                start + first_run + first_run + cap,
+                "no fresh cap per re-run"
+            );
+        }
+
+        // The same through the loop, with real children: two deltas ([27],
+        // then [55]) arriving at once, then a stall — the third run is
+        // killed by that ONE deadline after both deltas were unioned. The
+        // delta arms do not sleep on purpose: on a slow or contended
+        // runner a timed first run eats the slice the third run needs just
+        // to be recorded (CI run 47975262541), and the timings are the
+        // clock-free half's job, not this one's. Budget and cap sit at
+        // production's 1/10 so a multi-second runner stall still leaves
+        // the third run a recorded slice.
+        let budget = Duration::from_millis(9000);
+        let cap = budget + budget / 6;
+        let work = tempfile::tempdir().unwrap();
+        let witness = work.path().display().to_string();
+        let arms = format!(
+            "  1) printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  2) printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  *) sleep 30;;",
+            guest_pull_class_fixture(27),
+            guest_pull_class_fixture(55)
+        );
+        let binary = write_fake_genpolicy(work.path(), &numbered_fake_body(&witness, &arms));
+        let config = normalizer_config(binary, budget);
+        let started = std::time::Instant::now();
+        let error = current_thread_runtime()
+            .block_on(async {
+                config
+                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true)
+                    .await
+            })
+            .expect_err("the third run is killed inside the cap");
+        let elapsed = started.elapsed();
+        assert!(
+            format!("{error:#}").contains("genpolicy timed out: attempt 1"),
+            "{error:#}"
+        );
+        assert_eq!(
+            read_witness_u64(work.path(), "count"),
+            3,
+            "two deltas, then the stalled run"
+        );
+        assert_eq!(
+            pod_level_groups(work.path(), "seen-3.yaml"),
+            vec![0, 6, 27, 55],
+            "both deltas unioned before the stall"
+        );
+        assert!(
+            elapsed >= cap,
+            "the deadline is measured from the start: {elapsed:?}"
+        );
+        assert!(
+            elapsed < cap + Duration::from_millis(1500),
+            "the stalled run is killed, not waited out: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn residual_t4_the_legacy_path_keeps_the_total_budget_not_the_cap() {
+        // (T4, D2) The non-discovery path never reads the cap: with a
+        // 500 ms budget and a 3000 ms cap, a stalled child still fails
+        // inside the budget — start + 500 ms (plus kill latency), far short
+        // of the cap — with today's error text. PR #21's d1 and d2 pin the
+        // same through `run_genpolicy` directly.
+        let work = tempfile::tempdir().unwrap();
+        let binary = write_fake_genpolicy(work.path(), "#!/bin/sh\nsleep 5\n");
+        let budget = std::time::Duration::from_millis(500);
+        let mut config = normalizer_config(binary, budget);
+        config.discovery_request_cap = std::time::Duration::from_millis(3000);
+        let started = std::time::Instant::now();
+        let error = current_thread_runtime()
+            .block_on(async {
+                config
+                    .run_with_log_encryption(&fixed_descriptor(), None)
+                    .await
+            })
+            .expect_err("the stalled child hits the budget");
+        let elapsed = started.elapsed();
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("genpolicy timed out: attempt 1"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("exceeded the total budget"), "{rendered}");
+        assert!(elapsed >= budget, "inside the budget: {elapsed:?}");
+        assert!(
+            elapsed < config.discovery_request_cap - std::time::Duration::from_millis(500),
+            "not the cap: {elapsed:?}"
+        );
     }
 }
