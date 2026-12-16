@@ -61,6 +61,8 @@ request, `500m` CPU limit, and `64Mi`/`512Mi` memory request/limit. Keep these
 values aligned with CAP's container render and tenant quota arithmetic; this
 budget is separate from the primary workload's resource allowance.
 
+The `tenant-ingress` container's CPU limit mirrors CAP's `tenant_ingress_cpu_limit`: `1` when the application's CPU limit is above 500m and at most 1 (the non-legacy layout), `500m` otherwise. Keep it aligned with CAP's container render and tenant quota arithmetic.
+
 ## Signing Service Image
 
 Build the image from the repository root so the crate can embed the reviewed
