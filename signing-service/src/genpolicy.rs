@@ -2269,8 +2269,12 @@ fn tenant_ingress_cpu_limit(descriptor: &DeploymentDescriptor) -> &'static str {
 
 /// Mirrors CAP's `manifest::shape::platform_container_cpu_limit_millis`: the
 /// CPU limit the platform containers of this pod sum to, with the
-/// tenant-ingress container at the limit its rule gives it. `None` when the
-/// app has no usable CPU limit, as everywhere in this derivation.
+/// tenant-ingress container at the limit its rule gives it. An app without a
+/// usable CPU limit gets the standard sum, as in CAP (the rule gives the
+/// standard limit there); `None` only if a constant fails to parse or the sum
+/// overflows, which none of the shipped constants can. The no-annotation rule
+/// for an app without a CPU limit lives in the caller
+/// (`vm_vcpu_baseline_annotation`), on its `app_cpu_limit_millis` step.
 fn platform_container_cpu_limit_millis(descriptor: &DeploymentDescriptor) -> Option<u64> {
     let standard = cpu_quantity_millis(TENANT_INGRESS_CPU_LIMIT)?;
     let actual = cpu_quantity_millis(tenant_ingress_cpu_limit(descriptor))?;
