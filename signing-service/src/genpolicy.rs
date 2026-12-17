@@ -6766,10 +6766,14 @@ exit 101
         let cap = budget + budget / 6;
         let work = tempfile::tempdir().unwrap();
         let witness = work.path().display().to_string();
+        // Each arm stamps the wall clock (ns) as it starts: stamp-3 minus
+        // stamp-1 is what this runner needed to spawn, read and reap the
+        // two non-stalled children and spawn the stalled one.
         let arms = format!(
-            "  1) printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  2) printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  *) sleep 30;;",
+            "  1) date +%s%N > '{witness}/stamp-1'; printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  2) date +%s%N > '{witness}/stamp-2'; printf \"%s\" \"{}\" >&2; echo >&2; exit 1;;\n  *) date +%s%N > '{witness}/stamp-3'; sleep 30;;",
             guest_pull_class_fixture(27),
-            guest_pull_class_fixture(55)
+            guest_pull_class_fixture(55),
+            witness = witness
         );
         let binary = write_fake_genpolicy(work.path(), &numbered_fake_body(&witness, &arms));
         let config = normalizer_config(binary, budget);
@@ -6800,9 +6804,32 @@ exit 101
             elapsed >= cap,
             "the deadline is measured from the start: {elapsed:?}"
         );
+        // The kill bound, derived from this run's own scheduling rather
+        // than a fixed allowance: the kill is given the better of 1.5 s and
+        // three times what the two non-stalled arms needed on this run,
+        // and never more than the budget - a kill that ran past
+        // start + budget + cap was not killed by the one deadline. A fixed
+        // 1.5 s failed twice on contended CI runners (runs 47975262541 and
+        // 48792527062: 14.65 s against a 10.5 s cap, the same commit green
+        // on the rerun); the timings themselves stay the clock-free half's.
+        let stamp_ns = |name: &str| -> u128 {
+            fs::read_to_string(work.path().join(name))
+                .unwrap()
+                .trim()
+                .parse()
+                .expect("a wall-clock stamp in ns")
+        };
+        let arms_elapsed =
+            Duration::from_nanos(stamp_ns("stamp-3").saturating_sub(stamp_ns("stamp-1")) as u64);
+        let kill_latency = elapsed.saturating_sub(cap);
+        let allowance = Duration::from_millis(1500)
+            .max(3 * arms_elapsed)
+            .min(budget);
         assert!(
-            elapsed < cap + Duration::from_millis(1500),
-            "the stalled run is killed, not waited out: {elapsed:?}"
+            kill_latency < allowance,
+            "the stalled run is killed, not waited out: {kill_latency:?} past the cap \
+             (the two non-stalled arms took {arms_elapsed:?} on this run; allowed \
+             {allowance:?}; elapsed {elapsed:?})"
         );
     }
 
