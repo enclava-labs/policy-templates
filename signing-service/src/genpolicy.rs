@@ -2147,11 +2147,11 @@ fn resources(
 
 /// Mirrors CAP's shape derivation (manifest/shape.rs): an app memory limit
 /// below the fixed standard request selects the small workload shape, which
-/// renders standard sidecar budgets and a 1536Mi Kata baseline. The generated
+/// renders a 768Mi Kata baseline. The generated
 /// policy must match the pod CAP actually renders, so the same derivation
 /// runs here against the descriptor's signed resource limit.
 const STANDARD_APP_REQUEST_MIB: f64 = 512.0;
-const SMALL_VM_BASELINE_MIB: &str = "1536";
+const SMALL_VM_BASELINE_MIB: &str = "768";
 const KATA_DEFAULT_MEMORY_ANNOTATION: &str = "io.katacontainers.config.hypervisor.default_memory";
 
 const KATA_DEFAULT_VCPUS_ANNOTATION: &str = "io.katacontainers.config.hypervisor.default_vcpus";
@@ -3561,10 +3561,10 @@ exit 101
         assert!(yaml.contains("runtimeClassName: kata-qemu-snp-small"));
         assert!(yaml.contains("io.containerd.cri.runtime-handler: kata-qemu-snp-small"));
         assert!(!yaml.contains("runtime-handler: kata-qemu-snp\n"));
-        // Kata baseline and sidecar budgets match CAP's small shape: the
-        // 1536Mi baseline and standard sidecar budgets.
-        assert!(yaml.contains("io.katacontainers.config.hypervisor.default_memory: '1536'"));
-        assert!(yaml.contains("memory: 256Mi"));
+        // The Kata baseline annotation matches CAP's small shape. The agent
+        // policy rejects an annotation value that differs from this manifest;
+        // it does not compare container memory limits.
+        assert!(yaml.contains("io.katacontainers.config.hypervisor.default_memory: '768'"));
         assert!(yaml.contains("name: ATTESTATION_RUNTIME_CLASS"));
         assert!(yaml.contains("value: kata-qemu-snp-small"));
     }
