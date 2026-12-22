@@ -2160,15 +2160,24 @@ const COCO_DEV_RUNTIME_CLASS: &str = "kata-qemu-coco-dev";
 const KATA_BASELINE_VCPU_MILLIS: u64 = 1000;
 /// The vCPU count whose SNP launch measurement the platform approves.
 const APPROVED_SNP_VM_VCPUS: u64 = 4;
-/// Summed CPU limit of the platform containers rendered below:
-/// attestation-proxy and tenant-ingress (`sidecar_resources`) and enclava-init.
+/// Summed CPU limit of the platform containers rendered below at the
+/// standard tenant-ingress limit: attestation-proxy and tenant-ingress
+/// (`sidecar_resources`) and enclava-init. Inside its headroom band the
+/// tenant-ingress container takes a whole core instead
+/// (`tenant_ingress_cpu_limit`); the sum the pod actually renders is
+/// `platform_container_cpu_limit_millis`.
 ///
 /// CAP's own derivation also has a legacy bootstrap layout without the
 /// enclava-init sidecar (1000m). That layout is deliberately not mirrored:
 /// this manifest always renders enclava-init, so a cluster running CAP with
 /// `LEGACY_BOOTSTRAP_SCRIPT` cannot use this genpolicy path at all. Do not
 /// add a legacy switch here without rendering the legacy pod as well.
-const PLATFORM_CONTAINER_CPU_LIMIT_MILLIS: u64 = 1500;
+const STANDARD_PLATFORM_CONTAINER_CPU_LIMIT_MILLIS: u64 = 1500;
+/// The tenant-ingress CPU limit outside the headroom band, and the whole core
+/// the container takes inside it (CAP's `SIDECAR_CPU_LIMIT` and
+/// `TENANT_INGRESS_HEADROOM_CPU_LIMIT`, by value).
+const TENANT_INGRESS_CPU_LIMIT: &str = "500m";
+const TENANT_INGRESS_HEADROOM_CPU_LIMIT: &str = "1";
 
 /// A CPU quantity (`250m`, `1`, `1.5`) in millicores, rounded up to the next
 /// whole millicore as Kubernetes rounds a container limit. Mirrors CAP's
@@ -2226,6 +2235,54 @@ fn app_cpu_limit_millis(descriptor: &DeploymentDescriptor) -> Option<u64> {
         .and_then(|entry| cpu_quantity_millis(&entry.value))
 }
 
+/// Mirrors CAP's `manifest::shape::tenant_ingress_cpu_limit` for the
+/// non-legacy layout (this manifest never renders the legacy pod). The
+/// tenant-ingress container takes a whole core exactly when the VM the pod
+/// sums to boots the approved vCPU count both at the standard limit and with
+/// a core of headroom; everywhere else it keeps the standard limit, which is
+/// also what an app without a CPU limit, or with one Kubernetes cannot
+/// parse, gets. Derived from the same constants as CAP's rule, never from a
+/// fixed band: the band moves with the layout and with the constants.
+fn tenant_ingress_cpu_limit(descriptor: &DeploymentDescriptor) -> &'static str {
+    let boots_approved_count = |millis: u64| millis.div_ceil(1000) == APPROVED_SNP_VM_VCPUS;
+    let headroom = cpu_quantity_millis(TENANT_INGRESS_HEADROOM_CPU_LIMIT)
+        .zip(cpu_quantity_millis(TENANT_INGRESS_CPU_LIMIT))
+        .and_then(|(headroom, standard)| headroom.checked_sub(standard));
+    let standard_vm = app_cpu_limit_millis(descriptor).and_then(|app| {
+        (KATA_BASELINE_VCPU_MILLIS + STANDARD_PLATFORM_CONTAINER_CPU_LIMIT_MILLIS).checked_add(app)
+    });
+    let takes_a_core = match (standard_vm, headroom) {
+        (Some(millis), Some(headroom)) => {
+            boots_approved_count(millis)
+                && millis
+                    .checked_add(headroom)
+                    .is_some_and(boots_approved_count)
+        }
+        _ => false,
+    };
+    if takes_a_core {
+        TENANT_INGRESS_HEADROOM_CPU_LIMIT
+    } else {
+        TENANT_INGRESS_CPU_LIMIT
+    }
+}
+
+/// Mirrors CAP's `manifest::shape::platform_container_cpu_limit_millis`: the
+/// CPU limit the platform containers of this pod sum to, with the
+/// tenant-ingress container at the limit its rule gives it. An app without a
+/// usable CPU limit gets the standard sum, as in CAP (the rule gives the
+/// standard limit there); `None` only if a constant fails to parse or the sum
+/// overflows, which none of the shipped constants can. The no-annotation rule
+/// for an app without a CPU limit lives in the caller
+/// (`vm_vcpu_baseline_annotation`), on its `app_cpu_limit_millis` step.
+fn platform_container_cpu_limit_millis(descriptor: &DeploymentDescriptor) -> Option<u64> {
+    let standard = cpu_quantity_millis(TENANT_INGRESS_CPU_LIMIT)?;
+    let actual = cpu_quantity_millis(tenant_ingress_cpu_limit(descriptor))?;
+    STANDARD_PLATFORM_CONTAINER_CPU_LIMIT_MILLIS
+        .checked_sub(standard)
+        .and_then(|sum| sum.checked_add(actual))
+}
+
 /// Mirrors CAP's `manifest::shape::vm_vcpu_baseline_annotation`: an app CPU
 /// limit that would boot fewer vCPUs than the approved count gets a Kata
 /// `default_vcpus` baseline that brings baseline plus pod limits to 3.5,
@@ -2236,7 +2293,8 @@ fn vm_vcpu_baseline_annotation(descriptor: &DeploymentDescriptor) -> Option<Stri
     if descriptor.expected_runtime_class == COCO_DEV_RUNTIME_CLASS {
         return None;
     }
-    let pod = PLATFORM_CONTAINER_CPU_LIMIT_MILLIS.checked_add(app_cpu_limit_millis(descriptor)?)?;
+    let pod = platform_container_cpu_limit_millis(descriptor)?
+        .checked_add(app_cpu_limit_millis(descriptor)?)?;
     let unpadded_vcpus = KATA_BASELINE_VCPU_MILLIS.checked_add(pod)?.div_ceil(1000);
     if unpadded_vcpus >= APPROVED_SNP_VM_VCPUS {
         return None;
@@ -2297,7 +2355,7 @@ fn sidecar_resources() -> Value {
     // Both shapes render the same sidecar budget: the working set is fixed
     // platform overhead that does not shrink with the app, and the
     // attestation proxy's claim path demonstrably exceeds a reduced budget.
-    resources("100m", "128Mi", "500m", "256Mi")
+    resources("100m", "128Mi", TENANT_INGRESS_CPU_LIMIT, "256Mi")
 }
 
 fn app_container(
@@ -2540,7 +2598,7 @@ fn tenant_ingress_container_for_mode(
             mount("unlock-socket", "/run/enclava", false),
         ],
         "securityContext": security_context(10002, 10002, false, false, false, caps(&["ALL"], &[])),
-        "resources": sidecar_resources(),
+        "resources": resources("100m", "128Mi", tenant_ingress_cpu_limit(descriptor), "256Mi"),
     })
 }
 
@@ -3681,6 +3739,110 @@ exit 101
         let mut dev = descriptor_with_cpu_limit("100m");
         dev.expected_runtime_class = COCO_DEV_RUNTIME_CLASS.to_string();
         assert!(!cap_runtime_annotations(&dev).contains_key(KATA_DEFAULT_VCPUS_ANNOTATION));
+    }
+
+    fn rendered_container(descriptor: &DeploymentDescriptor, name: &str) -> serde_yaml::Value {
+        let manifest = render_pod_manifest(descriptor, None).unwrap();
+        let manifest: serde_yaml::Value = serde_yaml::from_str(&manifest).unwrap();
+        manifest["spec"]["containers"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|container| container["name"].as_str() == Some(name))
+            .cloned()
+            .unwrap_or_else(|| panic!("no container named {name}"))
+    }
+
+    fn ingress_cpu_limit(descriptor: &DeploymentDescriptor) -> String {
+        rendered_container(descriptor, "tenant-ingress")["resources"]["limits"]["cpu"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn small_shape_with_cpu(cpu: &str) -> DeploymentDescriptor {
+        let mut descriptor = small_descriptor();
+        descriptor.oci_runtime_spec.resources.limits[0].value = cpu.to_string();
+        descriptor
+    }
+
+    #[test]
+    fn tenant_ingress_cpu_limit_mirrors_cap_non_legacy_bands() {
+        // cap#550: CAP's tenant-ingress container takes a whole core exactly
+        // where the VM the pod sums to boots the approved vCPU count with a
+        // core of headroom. CAP's nine non-legacy vectors (manifest/shape.rs),
+        // read from the rendered container's CPU limit.
+        for (cpu, expected) in [
+            // Padded pods keep the sum the signing service mirrors.
+            ("100m", "500m"),
+            ("500m", "500m"),
+            ("500.5m", "1"),
+            ("501m", "1"),
+            ("1", "1"),
+            // One more millicore would boot a fifth vCPU.
+            ("1.0005", "500m"),
+            ("1001m", "500m"),
+            ("1.5", "500m"),
+            ("bogus", "500m"),
+        ] {
+            assert_eq!(
+                ingress_cpu_limit(&descriptor_with_cpu_limit(cpu)),
+                expected,
+                "cpu={cpu}"
+            );
+        }
+        // Without a CPU limit the rule gives the standard limit as well.
+        assert_eq!(ingress_cpu_limit(&fixed_descriptor()), "500m");
+    }
+
+    #[test]
+    fn tenant_ingress_headroom_band_renders_no_vcpu_annotation() {
+        // CAP's invariant (manifest/shape.rs): wherever the tenant-ingress
+        // container takes a core, the pod already boots the approved vCPU
+        // count unpadded, so the baseline annotation is absent there - moving
+        // the limit moves no annotation. Every millicore of the standard
+        // band, both shapes.
+        let (mut saw_a_core, mut saw_the_standard) = (false, false);
+        for millis in 1..=1500 {
+            let cpu = format!("{millis}m");
+            for descriptor in [descriptor_with_cpu_limit(&cpu), small_shape_with_cpu(&cpu)] {
+                let takes_a_core = ingress_cpu_limit(&descriptor) == "1";
+                let annotated = cap_runtime_annotations(&descriptor)
+                    .contains_key(KATA_DEFAULT_VCPUS_ANNOTATION);
+                assert!(
+                    !(takes_a_core && annotated),
+                    "cpu={cpu} class={}: the tenant-ingress container took a core and the pod still carries the baseline annotation",
+                    descriptor.expected_runtime_class
+                );
+                saw_a_core |= takes_a_core;
+                saw_the_standard |= !takes_a_core;
+            }
+        }
+        // The band is real, and so is everything outside it.
+        assert!(
+            saw_a_core && saw_the_standard,
+            "in 1..=1500m the rule must take a core somewhere and keep the standard limit somewhere else"
+        );
+        // The no-limit path is unchanged: no CPU limit, no annotation - and
+        // the rule on its own gives the standard limit.
+        let descriptor = fixed_descriptor();
+        assert!(app_cpu_limit_millis(&descriptor).is_none());
+        assert!(!cap_runtime_annotations(&descriptor).contains_key(KATA_DEFAULT_VCPUS_ANNOTATION));
+        assert_eq!(ingress_cpu_limit(&descriptor), "500m");
+    }
+
+    #[test]
+    fn attestation_proxy_keeps_the_standard_limit_in_the_headroom_band() {
+        // CAP keeps SIDECAR_CPU_LIMIT for the attestation proxy: only the
+        // tenant-ingress container takes the rule's core.
+        let descriptor = descriptor_with_cpu_limit("1");
+        assert_eq!(ingress_cpu_limit(&descriptor), "1");
+        let proxy = rendered_container(&descriptor, "attestation-proxy");
+        assert_eq!(proxy["resources"]["limits"]["cpu"].as_str(), Some("500m"));
+        assert_eq!(
+            proxy["resources"]["limits"]["memory"].as_str(),
+            Some("256Mi")
+        );
     }
 
     fn duplicate_limits_descriptor() -> DeploymentDescriptor {
