@@ -2153,7 +2153,7 @@ fn resources(
 /// Mirrors CAP's shape derivation (manifest/shape.rs): an app memory limit
 /// below the fixed standard request selects the small workload shape, which
 /// renders a 384Mi Kata baseline and keeps guest-pulled images on an
-/// encrypted block device held by the `image-store` native sidecar
+/// encrypted block device held by the `enclava-image-store` native sidecar
 /// (`image_store_container`). The generated
 /// policy must match the pod CAP actually renders, so the same derivation
 /// runs here against the descriptor's signed resource limit.
@@ -2591,7 +2591,7 @@ fn enclava_tools_container(log_enabled: bool) -> Result<Value> {
 /// container's `volumeDevices` entry is rendered.
 fn image_store_container() -> Result<Value> {
     Ok(json!({
-        "name": "image-store",
+        "name": "enclava-image-store",
         "image": enclava_init_image()?,
         "command": ["/bin/sh", "-c", IMAGE_STORE_COMMAND],
         "restartPolicy": "Always",
@@ -3639,7 +3639,7 @@ exit 101
             .and_then(Value::as_array)
             .expect("initContainers");
         let names: Vec<&str> = init.iter().map(|c| c["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["image-store", "enclava-tools"]);
+        assert_eq!(names, ["enclava-image-store", "enclava-tools"]);
 
         let sidecar = &init[0];
         let tools = &init[1];
