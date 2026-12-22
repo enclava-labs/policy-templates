@@ -1789,8 +1789,15 @@ fn render_pod_manifest(
         app_container(descriptor, log_encryption),
         attestation_proxy_container(descriptor)?,
         tenant_ingress_container(descriptor)?,
-        enclava_init_container(log_encryption)?,
+        enclava_init_container(descriptor, log_encryption)?,
     ];
+    let mut init_containers = Vec::new();
+    // First, before enclava-tools: Kata mounts the image store when this
+    // container is created, and every image pulled afterwards lands on it.
+    if is_small_shape(descriptor) {
+        init_containers.push(image_store_container()?);
+    }
+    init_containers.push(enclava_tools_container(log_encryption.is_some())?);
     let pod = json!({
         "apiVersion": "v1",
         "kind": "Pod",
@@ -1815,9 +1822,7 @@ fn render_pod_manifest(
                     None => json!([0, 6]),
                 },
             },
-            "initContainers": [
-                enclava_tools_container(log_encryption.is_some())?,
-            ],
+            "initContainers": init_containers,
             "containers": containers,
             "volumes": cap_volumes(descriptor, log_encryption.is_some()),
         },
@@ -2147,11 +2152,13 @@ fn resources(
 
 /// Mirrors CAP's shape derivation (manifest/shape.rs): an app memory limit
 /// below the fixed standard request selects the small workload shape, which
-/// renders a 704Mi Kata baseline. The generated
+/// renders a 384Mi Kata baseline and keeps guest-pulled images on an
+/// encrypted block device held by the `enclava-image-store` native sidecar
+/// (`image_store_container`). The generated
 /// policy must match the pod CAP actually renders, so the same derivation
 /// runs here against the descriptor's signed resource limit.
 const STANDARD_APP_REQUEST_MIB: f64 = 512.0;
-const SMALL_VM_BASELINE_MIB: &str = "704";
+const SMALL_VM_BASELINE_MIB: &str = "384";
 const KATA_DEFAULT_MEMORY_ANNOTATION: &str = "io.katacontainers.config.hypervisor.default_memory";
 
 const KATA_DEFAULT_VCPUS_ANNOTATION: &str = "io.katacontainers.config.hypervisor.default_vcpus";
@@ -2162,6 +2169,8 @@ const KATA_BASELINE_VCPU_MILLIS: u64 = 1000;
 const APPROVED_SNP_VM_VCPUS: u64 = 4;
 /// Summed CPU limit of the platform containers rendered below:
 /// attestation-proxy and tenant-ingress (`sidecar_resources`) and enclava-init.
+/// On the small shape enclava-init gives 50m of its 500m to the image-store
+/// native sidecar, whose limit Kata also counts, so the sum is the same.
 ///
 /// CAP's own derivation also has a legacy bootstrap layout without the
 /// enclava-init sidecar (1000m). That layout is deliberately not mirrored:
@@ -2571,7 +2580,42 @@ fn enclava_tools_container(log_enabled: bool) -> Result<Value> {
     }))
 }
 
-fn enclava_init_container(log_encryption: Option<&LogEncryptionConfig>) -> Result<Value> {
+/// Mirrors CAP's `build_image_store_container` (manifest/containers.rs): the
+/// small shape's native sidecar (an init container with
+/// `restartPolicy: Always`) that holds the image-store block device. Kata's
+/// agent formats and mounts the encrypted image store when a container with a
+/// device at `/dev/trusted_store` is created, so this container is listed
+/// first and is the only one that carries the device. Like `state` and
+/// `tls-state` on enclava-init, the device is backed by a StatefulSet
+/// volumeClaimTemplate that a bare Pod manifest has no field for; only the
+/// container's `volumeDevices` entry is rendered.
+fn image_store_container() -> Result<Value> {
+    Ok(json!({
+        "name": "enclava-image-store",
+        "image": enclava_init_image()?,
+        "command": ["/bin/sh", "-c", IMAGE_STORE_COMMAND],
+        "restartPolicy": "Always",
+        "volumeDevices": [
+            {"name": "image-store", "devicePath": "/dev/trusted_store"},
+        ],
+        "securityContext": security_context(0, 0, true, false, false, caps(&["ALL"], &[])),
+        "resources": resources("50m", "16Mi", "50m", "16Mi"),
+    }))
+}
+
+const IMAGE_STORE_COMMAND: &str = "while true; do sleep 3600; done";
+
+fn enclava_init_container(
+    descriptor: &DeploymentDescriptor,
+    log_encryption: Option<&LogEncryptionConfig>,
+) -> Result<Value> {
+    // CAP lowers enclava-init's CPU limit by the image-store sidecar's 50m
+    // where the pod carries one, keeping the platform CPU-limit sum.
+    let cpu_limit = if is_small_shape(descriptor) {
+        "450m"
+    } else {
+        "500m"
+    };
     let mut env = vec![
         value_env("ENCLAVA_INIT_CONFIG", "/etc/enclava-init/config.toml"),
         value_env("ENCLAVA_INIT_STAY_ALIVE", "true"),
@@ -2636,7 +2680,7 @@ fn enclava_init_container(log_encryption: Option<&LogEncryptionConfig>) -> Resul
             {"name": "tls-state", "devicePath": "/dev/csi1"},
         ],
         "securityContext": security_context(0, 0, true, true, true, caps(&["ALL"], &["$(privileged_caps)"])),
-        "resources": resources("50m", "64Mi", "500m", "512Mi"),
+        "resources": resources("50m", "64Mi", cpu_limit, "512Mi"),
     }))
 }
 
@@ -3564,9 +3608,136 @@ exit 101
         // The Kata baseline annotation matches CAP's small shape. The agent
         // policy rejects an annotation value that differs from this manifest;
         // it does not compare container memory limits.
-        assert!(yaml.contains("io.katacontainers.config.hypervisor.default_memory: '704'"));
+        assert!(yaml.contains("io.katacontainers.config.hypervisor.default_memory: '384'"));
         assert!(yaml.contains("name: ATTESTATION_RUNTIME_CLASS"));
         assert!(yaml.contains("value: kata-qemu-snp-small"));
+    }
+
+    fn rendered_pod(descriptor: &DeploymentDescriptor) -> Value {
+        serde_yaml::from_str(&render_pod_manifest(descriptor, None).unwrap()).unwrap()
+    }
+
+    fn pod_cpu_limit(container: &Value) -> u64 {
+        cpu_quantity_millis(
+            container
+                .pointer("/resources/limits/cpu")
+                .and_then(Value::as_str)
+                .expect("cpu limit"),
+        )
+        .expect("parseable cpu limit")
+    }
+
+    /// CAP's small pod keeps guest-pulled images on an encrypted block
+    /// device: a native sidecar listed first in `initContainers` holds
+    /// `/dev/trusted_store`. The agent policy is generated from this pod, so
+    /// it must carry the same container, in the same place.
+    #[test]
+    fn small_shape_manifest_holds_the_image_store_in_a_first_native_sidecar() {
+        let pod = rendered_pod(&small_descriptor());
+        let init = pod
+            .pointer("/spec/initContainers")
+            .and_then(Value::as_array)
+            .expect("initContainers");
+        let names: Vec<&str> = init.iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["enclava-image-store", "enclava-tools"]);
+
+        let sidecar = &init[0];
+        let tools = &init[1];
+        assert_eq!(sidecar["restartPolicy"], json!("Always"));
+        assert!(tools.get("restartPolicy").is_none());
+        assert_eq!(sidecar["image"], tools["image"]);
+        assert_eq!(
+            sidecar["command"],
+            json!(["/bin/sh", "-c", "while true; do sleep 3600; done"])
+        );
+        assert_eq!(
+            sidecar["volumeDevices"],
+            json!([{"name": "image-store", "devicePath": "/dev/trusted_store"}])
+        );
+        assert!(sidecar.get("volumeMounts").is_none());
+        assert_eq!(sidecar["securityContext"], tools["securityContext"]);
+        assert_eq!(
+            sidecar["resources"],
+            json!({
+                "requests": {"cpu": "50m", "memory": "16Mi"},
+                "limits": {"cpu": "50m", "memory": "16Mi"},
+            })
+        );
+
+        // Exactly one container in the pod carries the device.
+        let containers = pod
+            .pointer("/spec/containers")
+            .and_then(Value::as_array)
+            .expect("containers");
+        let holders = init
+            .iter()
+            .chain(containers.iter())
+            .filter(|c| {
+                c.get("volumeDevices")
+                    .and_then(Value::as_array)
+                    .is_some_and(|devices| {
+                        devices.iter().any(|d| {
+                            d["name"] == json!("image-store")
+                                || d["devicePath"] == json!("/dev/trusted_store")
+                        })
+                    })
+            })
+            .count();
+        assert_eq!(holders, 1);
+
+        // enclava-init gives up the sidecar's 50m: the platform CPU-limit sum
+        // the vCPU baseline is derived from does not move.
+        let enclava_init = containers
+            .iter()
+            .find(|c| c["name"] == json!("enclava-init"))
+            .expect("enclava-init");
+        assert_eq!(
+            enclava_init.pointer("/resources/limits/cpu"),
+            Some(&json!("450m"))
+        );
+        assert_eq!(
+            enclava_init["volumeDevices"],
+            json!([
+                {"name": "state", "devicePath": "/dev/csi0"},
+                {"name": "tls-state", "devicePath": "/dev/csi1"},
+            ])
+        );
+        let platform: u64 = containers
+            .iter()
+            .filter(|c| c["name"] != json!("web"))
+            .chain(std::iter::once(sidecar))
+            .map(pod_cpu_limit)
+            .sum();
+        assert_eq!(platform, PLATFORM_CONTAINER_CPU_LIMIT_MILLIS);
+    }
+
+    #[test]
+    fn standard_shape_manifest_has_no_image_store() {
+        let mut descriptor = small_descriptor();
+        descriptor.oci_runtime_spec.resources.limits[1].value = "1Gi".to_string();
+        descriptor.expected_runtime_class = "kata-qemu-snp".to_string();
+        let yaml = render_pod_manifest(&descriptor, None).unwrap();
+        assert!(!yaml.contains("image-store"));
+        assert!(!yaml.contains("trusted_store"));
+        assert!(!yaml.contains("restartPolicy"));
+        assert!(!yaml.contains("450m"));
+
+        let pod = rendered_pod(&descriptor);
+        let init = pod
+            .pointer("/spec/initContainers")
+            .and_then(Value::as_array)
+            .expect("initContainers");
+        let names: Vec<&str> = init.iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["enclava-tools"]);
+        let platform: u64 = pod
+            .pointer("/spec/containers")
+            .and_then(Value::as_array)
+            .expect("containers")
+            .iter()
+            .filter(|c| c["name"] != json!("web"))
+            .map(pod_cpu_limit)
+            .sum();
+        assert_eq!(platform, PLATFORM_CONTAINER_CPU_LIMIT_MILLIS);
     }
 
     #[test]
