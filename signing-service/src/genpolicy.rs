@@ -2147,11 +2147,11 @@ fn resources(
 
 /// Mirrors CAP's shape derivation (manifest/shape.rs): an app memory limit
 /// below the fixed standard request selects the small workload shape, which
-/// renders a 768Mi Kata baseline. The generated
+/// renders a 704Mi Kata baseline. The generated
 /// policy must match the pod CAP actually renders, so the same derivation
 /// runs here against the descriptor's signed resource limit.
 const STANDARD_APP_REQUEST_MIB: f64 = 512.0;
-const SMALL_VM_BASELINE_MIB: &str = "768";
+const SMALL_VM_BASELINE_MIB: &str = "704";
 const KATA_DEFAULT_MEMORY_ANNOTATION: &str = "io.katacontainers.config.hypervisor.default_memory";
 
 const KATA_DEFAULT_VCPUS_ANNOTATION: &str = "io.katacontainers.config.hypervisor.default_vcpus";
@@ -3564,7 +3564,7 @@ exit 101
         // The Kata baseline annotation matches CAP's small shape. The agent
         // policy rejects an annotation value that differs from this manifest;
         // it does not compare container memory limits.
-        assert!(yaml.contains("io.katacontainers.config.hypervisor.default_memory: '768'"));
+        assert!(yaml.contains("io.katacontainers.config.hypervisor.default_memory: '704'"));
         assert!(yaml.contains("name: ATTESTATION_RUNTIME_CLASS"));
         assert!(yaml.contains("value: kata-qemu-snp-small"));
     }
