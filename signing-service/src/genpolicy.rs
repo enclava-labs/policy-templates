@@ -1779,10 +1779,10 @@ fn render_pod_manifest(
     descriptor: &DeploymentDescriptor,
     log_encryption: Option<&LogEncryptionConfig>,
 ) -> Result<String> {
-    // Duplicate resource names are ambiguous here: shape derivation reads the
-    // first `memory` limit while ResourceMap serialization keeps the last, so
-    // a duplicated name would render a manifest that disagrees with the
-    // derived shape. Reject before any shape decision or manifest output.
+    // Duplicate resource names are ambiguous here: the vCPU baseline reads the
+    // first `cpu` limit while ResourceMap serialization keeps the last, so a
+    // duplicated name would render a manifest that disagrees with its own
+    // baseline annotation. Reject before any derivation or manifest output.
     validate_unique_resource_names(descriptor)?;
     let pod_name = format!("{}-0", descriptor.app_name);
     let containers = vec![
@@ -2145,12 +2145,13 @@ fn resources(
     })
 }
 
-/// Mirrors CAP's shape derivation (manifest/shape.rs): an app memory limit
-/// below the fixed standard request selects the small workload shape, which
-/// renders a 704Mi Kata baseline. The generated
-/// policy must match the pod CAP actually renders, so the same derivation
-/// runs here against the descriptor's signed resource limit.
-const STANDARD_APP_REQUEST_MIB: f64 = 512.0;
+/// The runtime class CAP renders with the 704Mi Kata baseline annotation
+/// (CAP's `manifest::shape::SMALL_RUNTIME_CLASS` and `SMALL_VM_BASELINE_MIB`).
+/// The signed `expected_runtime_class` alone selects it here. CAP decides
+/// which class an app may sign and verifies it at acceptance, so this service
+/// renders the pod of the signed class and does not re-derive the shape from
+/// the memory limit.
+const SMALL_RUNTIME_CLASS: &str = "kata-qemu-snp-small";
 const SMALL_VM_BASELINE_MIB: &str = "704";
 const KATA_DEFAULT_MEMORY_ANNOTATION: &str = "io.katacontainers.config.hypervisor.default_memory";
 
@@ -2251,48 +2252,15 @@ fn vm_vcpu_baseline_annotation(descriptor: &DeploymentDescriptor) -> Option<Stri
     })
 }
 
-fn memory_limit_mib(value: &str) -> Option<f64> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed != value {
-        return None;
-    }
-    let units = [
-        ("TiB", 1024.0 * 1024.0),
-        ("Ti", 1024.0 * 1024.0),
-        ("GiB", 1024.0),
-        ("Gi", 1024.0),
-        ("MiB", 1.0),
-        ("Mi", 1.0),
-    ];
-    let (number, multiplier) = units
-        .iter()
-        .find_map(|(suffix, multiplier)| trimmed.strip_suffix(suffix).map(|n| (n, *multiplier)))?;
-    let parsed: f64 = number.parse().ok()?;
-    if !parsed.is_finite() || parsed < 0.0 {
-        return None;
-    }
-    Some(parsed * multiplier)
-}
-
-fn app_memory_limit_mib(descriptor: &DeploymentDescriptor) -> Option<f64> {
-    descriptor
-        .oci_runtime_spec
-        .resources
-        .limits
-        .iter()
-        .find(|entry| entry.name == "memory")
-        .and_then(|entry| memory_limit_mib(&entry.value))
-}
-
 fn is_small_shape(descriptor: &DeploymentDescriptor) -> bool {
-    app_memory_limit_mib(descriptor)
-        .map(|mib| mib < STANDARD_APP_REQUEST_MIB)
-        .unwrap_or(false)
+    descriptor.expected_runtime_class == SMALL_RUNTIME_CLASS
 }
 
-/// Sidecar budgets must match what CAP renders for the resolved shape: the
-/// kata agent policy checks each container's OCI memory limit against this
-/// manifest.
+/// Sidecar budgets as CAP renders them for the standard shape. The agent
+/// policy does not bind the memory values, so CAP's small-shape values are
+/// not mirrored: the stock Kata rules (`rules.rego`) compare no container
+/// memory request or limit, and the generated policy text does not carry
+/// them.
 fn sidecar_resources() -> Value {
     // Both shapes render the same sidecar budget: the working set is fixed
     // platform overhead that does not shrink with the app, and the
@@ -3562,8 +3530,10 @@ exit 101
         assert!(yaml.contains("io.containerd.cri.runtime-handler: kata-qemu-snp-small"));
         assert!(!yaml.contains("runtime-handler: kata-qemu-snp\n"));
         // The Kata baseline annotation matches CAP's small shape. The agent
-        // policy rejects an annotation value that differs from this manifest;
-        // it does not compare container memory limits.
+        // policy needs the key here: the stock Kata rules
+        // (`allow_anno_key_value`) reject a pod annotation whose key the
+        // policy lacks. They compare neither its value nor container memory
+        // limits.
         assert!(yaml.contains("io.katacontainers.config.hypervisor.default_memory: '704'"));
         assert!(yaml.contains("name: ATTESTATION_RUNTIME_CLASS"));
         assert!(yaml.contains("value: kata-qemu-snp-small"));
@@ -3573,7 +3543,7 @@ exit 101
     fn standard_shape_manifest_keeps_existing_rendering() {
         let descriptor = fixed_descriptor();
         assert!(!is_small_shape(&descriptor));
-        // An explicit >=512Mi limit also stays standard.
+        // The default class at an explicit >=512Mi limit also stays standard.
         let mut big = small_descriptor();
         big.oci_runtime_spec.resources.limits[1].value = "1Gi".to_string();
         big.expected_runtime_class = "kata-qemu-snp".to_string();
@@ -3583,6 +3553,156 @@ exit 101
         let container = attestation_proxy_container(&big).unwrap();
         let yaml = serde_yaml::to_string(&container).unwrap();
         assert!(yaml.contains("memory: 256Mi"));
+    }
+
+    fn descriptor_with_class_and_memory_limit(class: &str, memory: &str) -> DeploymentDescriptor {
+        let mut descriptor = small_descriptor();
+        descriptor.oci_runtime_spec.resources.limits[1].value = memory.to_string();
+        descriptor.expected_runtime_class = class.to_string();
+        descriptor
+    }
+
+    /// The Kata baseline annotation of the manifest handed to genpolicy.
+    fn rendered_baseline(descriptor: &DeploymentDescriptor) -> Option<String> {
+        let manifest = render_pod_manifest(descriptor, None).unwrap();
+        let pod: serde_yaml::Value = serde_yaml::from_str(&manifest).unwrap();
+        pod["metadata"]["annotations"]
+            .get(KATA_DEFAULT_MEMORY_ANNOTATION)
+            .map(|value| value.as_str().expect("annotation is a string").to_string())
+    }
+
+    #[test]
+    fn tuned_class_at_any_memory_renders_the_baseline_annotation() {
+        // CAP renders the 704Mi baseline on every pod of the small class, so
+        // the policy needs the key at 512Mi and above as well as below. The
+        // memory limit, readable or not, takes no part.
+        for memory in [
+            "128Mi", "256Mi", "511Mi", "512Mi", "1Gi", "2Gi", "8Gi", "bogus",
+        ] {
+            let descriptor = descriptor_with_class_and_memory_limit(SMALL_RUNTIME_CLASS, memory);
+            assert_eq!(
+                rendered_baseline(&descriptor).as_deref(),
+                Some("704"),
+                "memory={memory}"
+            );
+        }
+        let mut no_memory_limit = small_descriptor();
+        no_memory_limit.oci_runtime_spec.resources = Resources::default();
+        assert_eq!(rendered_baseline(&no_memory_limit).as_deref(), Some("704"));
+    }
+
+    #[test]
+    fn default_class_below_512mi_renders_no_baseline_annotation() {
+        // Only the exact small class gets the baseline. A pod of any other
+        // class runs on the runtime's own baseline, so its policy lists no
+        // key, below 512Mi as well. No released CLI signs such a pair; under
+        // the memory rule it rendered the key.
+        for class in [
+            "kata-qemu-snp",
+            COCO_DEV_RUNTIME_CLASS,
+            "kata-qemu-snp-smaller",
+        ] {
+            for memory in ["64Mi", "128Mi", "256Mi", "511Mi"] {
+                let descriptor = descriptor_with_class_and_memory_limit(class, memory);
+                assert_eq!(
+                    rendered_baseline(&descriptor),
+                    None,
+                    "class={class} memory={memory}"
+                );
+            }
+        }
+    }
+
+    /// The memory quantity parser behind this service's shape rule until it
+    /// followed the signed class, moved here unchanged. It is the same
+    /// function as CAP's `manifest::shape::memory_limit_mib`, which every
+    /// released CLI (v0.1.0 to v0.1.24) uses to choose the class it signs.
+    fn memory_limit_mib(value: &str) -> Option<f64> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed != value {
+            return None;
+        }
+        let units = [
+            ("TiB", 1024.0 * 1024.0),
+            ("Ti", 1024.0 * 1024.0),
+            ("GiB", 1024.0),
+            ("Gi", 1024.0),
+            ("MiB", 1.0),
+            ("Mi", 1.0),
+        ];
+        let (number, multiplier) = units.iter().find_map(|(suffix, multiplier)| {
+            trimmed.strip_suffix(suffix).map(|n| (n, *multiplier))
+        })?;
+        let parsed: f64 = number.parse().ok()?;
+        if !parsed.is_finite() || parsed < 0.0 {
+            return None;
+        }
+        Some(parsed * multiplier)
+    }
+
+    /// The shape rule this service applied before: small when the descriptor's
+    /// memory limit is below 512Mi, whatever class it signed.
+    fn memory_rule_is_small_shape(descriptor: &DeploymentDescriptor) -> bool {
+        descriptor
+            .oci_runtime_spec
+            .resources
+            .limits
+            .iter()
+            .find(|entry| entry.name == "memory")
+            .and_then(|entry| memory_limit_mib(&entry.value))
+            .map(|mib| mib < 512.0)
+            .unwrap_or(false)
+    }
+
+    /// A descriptor as a released CLI signs it (CAP's `runtime_class_for`): the
+    /// configured memory limit goes into the signed resources unchanged and
+    /// picks the class by the memory rule, the small one below 512Mi and the
+    /// platform release's default otherwise.
+    fn released_cli_descriptor(memory: &str, release_default_class: &str) -> DeploymentDescriptor {
+        let mut descriptor = descriptor_with_class_and_memory_limit(release_default_class, memory);
+        if memory_rule_is_small_shape(&descriptor) {
+            descriptor.expected_runtime_class = SMALL_RUNTIME_CLASS.to_string();
+        }
+        descriptor
+    }
+
+    #[test]
+    fn released_cli_descriptors_render_identically() {
+        // The shape is the only thing the rule change touches. For every
+        // descriptor a released CLI can sign, the signed class and the memory
+        // limit give the same shape, so the manifest handed to genpolicy, and
+        // with it the generated policy, is what it was under the memory rule.
+        let below_512mi = [
+            "0Mi", "64Mi", "128Mi", "256Mi", "256MiB", "0.25Gi", "1e2Mi", "511Mi", "511.9Mi",
+        ];
+        // At 512Mi and above, and for a quantity the rule cannot read, the
+        // released CLI signs the release default.
+        let default_class_limits = [
+            "512Mi", "512MiB", "0.5Gi", "513Mi", "1Gi", "1.5GiB", "2Gi", "8Gi", "1Ti", "256M",
+            "256", " 256Mi", "bogus",
+        ];
+        for release_default_class in ["kata-qemu-snp", COCO_DEV_RUNTIME_CLASS] {
+            for (limits, signs_small_class) in
+                [(&below_512mi[..], true), (&default_class_limits[..], false)]
+            {
+                for memory in limits {
+                    let case = format!("default={release_default_class} memory={memory:?}");
+                    let descriptor = released_cli_descriptor(memory, release_default_class);
+                    assert_eq!(
+                        descriptor.expected_runtime_class == SMALL_RUNTIME_CLASS,
+                        signs_small_class,
+                        "{case}"
+                    );
+                    let before = memory_rule_is_small_shape(&descriptor);
+                    assert_eq!(is_small_shape(&descriptor), before, "{case}");
+                    assert_eq!(
+                        rendered_baseline(&descriptor).as_deref(),
+                        before.then_some("704"),
+                        "{case}"
+                    );
+                }
+            }
+        }
     }
 
     fn descriptor_with_cpu_limit(cpu: &str) -> DeploymentDescriptor {
@@ -3596,8 +3716,10 @@ exit 101
     #[test]
     fn low_cpu_manifest_carries_cap_vcpu_baseline_annotation() {
         // cap#392: CAP pads a low-CPU pod to the approved vCPU count with the
-        // Kata default_vcpus annotation. The agent policy rejects annotations
-        // missing from this manifest, so it must carry the same key and value.
+        // Kata default_vcpus annotation. The agent policy rejects a pod
+        // annotation whose key is missing from this manifest and does not
+        // compare the value, so the key must be here whenever CAP renders it.
+        // The value mirrors CAP's.
         for (cpu, baseline) in [
             ("0.5", "1.5"),
             ("500m", "1.5"),
@@ -3684,9 +3806,9 @@ exit 101
     }
 
     fn duplicate_limits_descriptor() -> DeploymentDescriptor {
-        // Two `memory` limits: first-match shape derivation would read 1Gi
-        // (standard) while ResourceMap serialization keeps 128Mi — the exact
-        // ambiguity the validation must reject rather than resolve.
+        // Two `memory` limits: a first-match reader would see 1Gi while
+        // ResourceMap serialization keeps 128Mi — the exact ambiguity the
+        // validation must reject rather than resolve.
         let mut descriptor = small_descriptor();
         descriptor.oci_runtime_spec.resources.limits = vec![
             EnvVar {

@@ -255,10 +255,10 @@ pub fn verify_descriptor<'a>(
 /// resource names are unique by construction on its render path
 /// (`cap_app_oci_runtime_spec` emits exactly one cpu/memory entry per list).
 /// The descriptor's `Vec<EnvVar>` encoding can carry duplicates where
-/// consumers disagree on the winner — genpolicy shape selection reads the
-/// FIRST `memory` limit while `ResourceMap` manifest serialization keeps the
-/// LAST — which would render a pod whose resources diverge from the policy's
-/// derived shape. Fail closed instead of resolving a winner.
+/// consumers disagree on the winner — the genpolicy vCPU baseline reads the
+/// FIRST `cpu` limit while `ResourceMap` manifest serialization keeps the
+/// LAST — which would render a pod whose resources diverge from its own
+/// baseline annotation. Fail closed instead of resolving a winner.
 pub fn validate_unique_resource_names(descriptor: &DeploymentDescriptor) -> Result<()> {
     fn check(entries: &[EnvVar], field: &str) -> Result<()> {
         let mut seen = std::collections::HashSet::new();
