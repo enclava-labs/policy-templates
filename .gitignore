@@ -1,4 +1,5 @@
 /signing-service/target/
+/target/
 owner-state.sqlite3*
 
 .planning/debug/
