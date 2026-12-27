@@ -2158,10 +2158,15 @@ const KATA_DEFAULT_VCPUS_ANNOTATION: &str = "io.katacontainers.config.hypervisor
 const COCO_DEV_RUNTIME_CLASS: &str = "kata-qemu-coco-dev";
 /// Kata's baseline vCPU count (`default_vcpus`) for the SNP handler.
 const KATA_BASELINE_VCPU_MILLIS: u64 = 1000;
-/// The vCPU count whose SNP launch measurement the platform approves.
+/// The vCPU count whose SNP launch measurement every platform release approves.
 const APPROVED_SNP_VM_VCPUS: u64 = 4;
-/// Summed CPU limit of the platform containers rendered below:
-/// attestation-proxy and tenant-ingress (`sidecar_resources`) and enclava-init.
+/// The larger vCPU count a release may approve as well (cap#586), for an app
+/// CPU limit the standard VM cannot hold. CAP refuses such an app before
+/// signing where it is not approved; this service only mirrors the pod.
+const LARGE_SNP_VM_VCPUS: u64 = 8;
+/// Summed CPU limit of the platform containers rendered below on the standard
+/// VM: attestation-proxy and tenant-ingress (`sidecar_resources`) and
+/// enclava-init.
 ///
 /// CAP's own derivation also has a legacy bootstrap layout without the
 /// enclava-init sidecar (1000m). That layout is deliberately not mirrored:
@@ -2169,6 +2174,9 @@ const APPROVED_SNP_VM_VCPUS: u64 = 4;
 /// `LEGACY_BOOTSTRAP_SCRIPT` cannot use this genpolicy path at all. Do not
 /// add a legacy switch here without rendering the legacy pod as well.
 const PLATFORM_CONTAINER_CPU_LIMIT_MILLIS: u64 = 1500;
+/// The same sum on the large VM, where tenant-ingress has 2 CPUs
+/// (`tenant_ingress_resources`) instead of 500m.
+const LARGE_VM_PLATFORM_CONTAINER_CPU_LIMIT_MILLIS: u64 = 3000;
 
 /// A CPU quantity (`250m`, `1`, `1.5`) in millicores, rounded up to the next
 /// whole millicore as Kubernetes rounds a container limit. Mirrors CAP's
@@ -2226,22 +2234,41 @@ fn app_cpu_limit_millis(descriptor: &DeploymentDescriptor) -> Option<u64> {
         .and_then(|entry| cpu_quantity_millis(&entry.value))
 }
 
+/// Mirrors CAP's `manifest::shape::needs_large_vm`: the app CPU limit is above
+/// what the standard VM holds next to the platform containers.
+fn needs_large_vm(descriptor: &DeploymentDescriptor) -> bool {
+    app_cpu_limit_millis(descriptor).is_some_and(|app| {
+        app > APPROVED_SNP_VM_VCPUS * 1000
+            - KATA_BASELINE_VCPU_MILLIS
+            - PLATFORM_CONTAINER_CPU_LIMIT_MILLIS
+    })
+}
+
 /// Mirrors CAP's `manifest::shape::vm_vcpu_baseline_annotation`: an app CPU
-/// limit that would boot fewer vCPUs than the approved count gets a Kata
-/// `default_vcpus` baseline that brings baseline plus pod limits to 3.5,
-/// which Kata rounds to four. CAP renders this annotation on the pod, and the
-/// generated agent policy rejects any annotation it did not see here, so the
-/// derivation must stay identical on both sides.
+/// limit that would boot fewer vCPUs than the approved count it is sized for
+/// gets a Kata `default_vcpus` baseline that brings baseline plus pod limits to
+/// half a vCPU below that count (3.5 or 7.5), which Kata rounds up. CAP renders
+/// this annotation on the pod, and the generated agent policy rejects any
+/// annotation it did not see here, so the derivation must stay identical on
+/// both sides.
 fn vm_vcpu_baseline_annotation(descriptor: &DeploymentDescriptor) -> Option<String> {
     if descriptor.expected_runtime_class == COCO_DEV_RUNTIME_CLASS {
         return None;
     }
-    let pod = PLATFORM_CONTAINER_CPU_LIMIT_MILLIS.checked_add(app_cpu_limit_millis(descriptor)?)?;
+    let (approved_vcpus, platform) = if needs_large_vm(descriptor) {
+        (
+            LARGE_SNP_VM_VCPUS,
+            LARGE_VM_PLATFORM_CONTAINER_CPU_LIMIT_MILLIS,
+        )
+    } else {
+        (APPROVED_SNP_VM_VCPUS, PLATFORM_CONTAINER_CPU_LIMIT_MILLIS)
+    };
+    let pod = platform.checked_add(app_cpu_limit_millis(descriptor)?)?;
     let unpadded_vcpus = KATA_BASELINE_VCPU_MILLIS.checked_add(pod)?.div_ceil(1000);
-    if unpadded_vcpus >= APPROVED_SNP_VM_VCPUS {
+    if unpadded_vcpus >= approved_vcpus {
         return None;
     }
-    let millis = APPROVED_SNP_VM_VCPUS * 1000 - 500 - pod;
+    let millis = approved_vcpus * 1000 - 500 - pod;
     let fraction = format!("{:03}", millis % 1000);
     let fraction = fraction.trim_end_matches('0');
     Some(if fraction.is_empty() {
@@ -2298,6 +2325,16 @@ fn sidecar_resources() -> Value {
     // platform overhead that does not shrink with the app, and the
     // attestation proxy's claim path demonstrably exceeds a reduced budget.
     resources("100m", "128Mi", "500m", "256Mi")
+}
+
+/// tenant-ingress limits: the sidecar budget, raised on the large VM as CAP's
+/// `tenant_ingress_cpu_limit` and `tenant_ingress_memory_limit` raise it.
+fn tenant_ingress_resources(descriptor: &DeploymentDescriptor) -> Value {
+    if needs_large_vm(descriptor) {
+        resources("100m", "128Mi", "2", "512Mi")
+    } else {
+        sidecar_resources()
+    }
 }
 
 fn app_container(
@@ -2540,7 +2577,7 @@ fn tenant_ingress_container_for_mode(
             mount("unlock-socket", "/run/enclava", false),
         ],
         "securityContext": security_context(10002, 10002, false, false, false, caps(&["ALL"], &[])),
-        "resources": sidecar_resources(),
+        "resources": tenant_ingress_resources(descriptor),
     })
 }
 
@@ -3666,10 +3703,10 @@ exit 101
 
     #[test]
     fn standard_cpu_manifest_keeps_existing_annotations() {
-        // Limits the runtime baseline already sizes to the approved count,
-        // limits above it, unparseable limits and the unmeasured dev class
-        // all render exactly as before.
-        for cpu in ["501m", "1", "1.5", "2", "bogus"] {
+        // Limits the runtime baseline already sizes to an approved count,
+        // limits above the largest, unparseable limits and the unmeasured dev
+        // class carry no annotation.
+        for cpu in ["501m", "1", "1.5", "4", "5", "bogus"] {
             let annotations = cap_runtime_annotations(&descriptor_with_cpu_limit(cpu));
             assert!(
                 !annotations.contains_key(KATA_DEFAULT_VCPUS_ANNOTATION),
@@ -3681,6 +3718,53 @@ exit 101
         let mut dev = descriptor_with_cpu_limit("100m");
         dev.expected_runtime_class = COCO_DEV_RUNTIME_CLASS.to_string();
         assert!(!cap_runtime_annotations(&dev).contains_key(KATA_DEFAULT_VCPUS_ANNOTATION));
+    }
+
+    /// The annotation arithmetic above assumes these sums, so a changed
+    /// sidecar limit has to fail here (cap#586).
+    #[test]
+    fn rendered_container_cpu_limits_match_the_vcpu_arithmetic() {
+        for (cpu, platform, ingress) in [
+            (
+                "1500m",
+                PLATFORM_CONTAINER_CPU_LIMIT_MILLIS,
+                ("500m", "256Mi"),
+            ),
+            (
+                "1501m",
+                LARGE_VM_PLATFORM_CONTAINER_CPU_LIMIT_MILLIS,
+                ("2", "512Mi"),
+            ),
+        ] {
+            let manifest: serde_yaml::Value = serde_yaml::from_str(
+                &GenpolicyConfig {
+                    binary: PathBuf::from("/opt/kata/bin/genpolicy"),
+                    version_pin: "kata-containers-3.12.0".to_string(),
+                    rules_path: PathBuf::from("/etc/enclava/genpolicy/rules.rego"),
+                    settings_dir: None,
+                    total_budget: std::time::Duration::from_secs(30),
+                    discovery_request_cap: DEFAULT_DISCOVERY_REQUEST_CAP,
+                    max_concurrent: 2,
+                }
+                .build_invocation(&descriptor_with_cpu_limit(cpu))
+                .unwrap()
+                .manifest_yaml,
+            )
+            .unwrap();
+            let limit = |name: &str, resource: &str| {
+                manifest_container(&manifest, name).unwrap()["resources"]["limits"][resource]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            };
+            let sum: u64 = ["attestation-proxy", "tenant-ingress", "enclava-init"]
+                .iter()
+                .map(|name| cpu_quantity_millis(&limit(name, "cpu")).unwrap())
+                .sum();
+            assert_eq!(sum, platform, "cpu={cpu}");
+            assert_eq!(limit("tenant-ingress", "cpu"), ingress.0, "cpu={cpu}");
+            assert_eq!(limit("tenant-ingress", "memory"), ingress.1, "cpu={cpu}");
+        }
     }
 
     fn duplicate_limits_descriptor() -> DeploymentDescriptor {
