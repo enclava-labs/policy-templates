@@ -178,11 +178,13 @@ honours the same field in its request file.
 `enclava-policy-artifact`) is only the default for new policies, used when the
 request states no variant.
 
-- Set it only after every CAP API served by this signing service runs a build
-  containing the CAP side of that change. Older builds render the restart
-  script, which the marked policy does not allow.
-- With such a CAP and this service deployed, the setting can be switched at any
-  time: artifacts already signed keep their variant.
+- Before setting it, **every CAP instance** served by this signing service must
+  run a release that states the artifact's variant in `tenant_ingress_reload`.
+  A release that only renders the reload script is not enough: it asks for no
+  variant, so it rejects artifacts signed with the other setting. Order: first
+  the signing service and all CAP instances, then the setting.
+- After that the setting can be switched at any time: artifacts already signed
+  keep their variant.
 - After marked deployments exist, rolling CAP back below that build breaks
   their re-renders, and rolling this service back to a build that ignores
   `tenant_ingress_reload` rejects them unless the setting matches. Rollback

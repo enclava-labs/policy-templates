@@ -46,7 +46,11 @@ fn main() -> Result<()> {
     // TERMed before the CLI exits with an interrupted status.
     let generation = async {
         GenpolicyConfig::from_env()
-            .run_with_log_encryption(&inputs.descriptor, None, request.tenant_ingress_reload)
+            .run_with_log_encryption(
+                &inputs.descriptor,
+                request.log_encryption.as_ref(),
+                request.tenant_ingress_reload,
+            )
             .await
     };
     let generated_agent_policy = runtime.block_on(async {

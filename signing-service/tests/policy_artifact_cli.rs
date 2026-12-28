@@ -1,5 +1,6 @@
-//! The standalone `policy-artifact` command takes the tenant-ingress variant
-//! from its own environment, unless the request states one.
+//! The standalone `policy-artifact` command reproduces the service's policy:
+//! it takes the tenant-ingress variant from its own environment unless the
+//! request states one, and passes the request's log encryption on.
 #![cfg(unix)]
 
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
@@ -10,7 +11,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use enclava_policy_signing_service::{
     descriptor::{
         descriptor_canonical_bytes, DeploymentDescriptor, DeploymentDescriptorEnvelope,
-        OciRuntimeSpec, Port, Sidecars, SignerIdentity,
+        LogEncryptionConfig, OciRuntimeSpec, Port, Sidecars, SignerIdentity,
     },
     genpolicy::GenpolicyConfig,
     keyring::{canonical_keyring_bytes, Member, OrgKeyring, OrgKeyringEnvelope, Role},
@@ -49,7 +50,7 @@ fn fake_genpolicy_output() -> String {
     });
     format!(
         "package agent_policy\n\npolicy_data := {}",
-        json!({"containers": containers, "common": {"sfprefix": "", "cpath": ""}})
+        json!({"containers": containers, "common": {"sfprefix": "MANIFEST", "cpath": ""}})
     )
 }
 
@@ -114,9 +115,13 @@ fn standalone_variant_follows_its_environment_unless_the_request_states_one() {
     let policy = work.path().join("policy.rego");
     fs::write(&policy, fake_genpolicy_output()).unwrap();
     let genpolicy = work.path().join("fake-genpolicy");
+    // `$2` is the pod manifest: the policy differs whenever the manifest does.
     fs::write(
         &genpolicy,
-        format!("#!/bin/sh\ncat '{}'\n", policy.display()),
+        format!(
+            "#!/bin/sh\ndigest=$(sha256sum \"$2\" | cut -c1-64)\nsed \"s/MANIFEST/$digest/\" '{}'\n",
+            policy.display()
+        ),
     )
     .unwrap();
     fs::set_permissions(&genpolicy, fs::Permissions::from_mode(0o755)).unwrap();
@@ -157,18 +162,29 @@ fn standalone_variant_follows_its_environment_unless_the_request_states_one() {
         .build()
         .unwrap();
 
-    for (setting, requested, reload) in [
-        (None, None, false),
-        (Some("1"), None, true),
-        (None, Some(true), true),
-        (Some("1"), Some(false), false),
+    let log_encryption = LogEncryptionConfig {
+        algorithm: "x25519-hpke-v1".to_string(),
+        key_id: "logs-cli".to_string(),
+        public_key_base64url: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+        public_key_sha256: "sha256:Zmh6rfhivXdsj8GLjp-OIAiXFIVu4jOzkCpZHQ1fKSU".to_string(),
+    };
+
+    for (setting, requested, reload, encrypted) in [
+        (None, None, false, false),
+        (Some("1"), None, true, false),
+        (None, Some(true), true, false),
+        (Some("1"), Some(false), false, false),
+        (Some("1"), None, true, true),
+        (None, Some(true), true, true),
+        (Some("1"), Some(false), false, true),
     ] {
+        let log_encryption = encrypted.then_some(&log_encryption);
         let mut descriptor = descriptor();
-        // What the signer expects: the policy of the variant under test.
+        // What the signer expects: the service's policy for this request.
         let generated = runtime
             .block_on(GenpolicyConfig::from_env().run_with_log_encryption(
                 &descriptor,
-                None,
+                log_encryption,
                 Some(reload),
             ))
             .unwrap();
@@ -191,6 +207,9 @@ fn standalone_variant_follows_its_environment_unless_the_request_states_one() {
         if let Some(requested) = requested {
             request["tenant_ingress_reload"] = json!(requested);
         }
+        if let Some(log_encryption) = log_encryption {
+            request["log_encryption"] = serde_json::to_value(log_encryption).unwrap();
+        }
         let request_path = work.path().join("request.json");
         fs::write(&request_path, serde_json::to_vec(&request).unwrap()).unwrap();
 
@@ -207,11 +226,12 @@ fn standalone_variant_follows_its_environment_unless_the_request_states_one() {
         let output = command.output().unwrap();
         assert!(
             output.status.success(),
-            "{setting:?} {requested:?}: {}",
+            "{setting:?} {requested:?} encrypted={encrypted}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         let artifact: Value = serde_json::from_slice(&output.stdout).unwrap();
         let text = artifact["agent_policy_text"].as_str().unwrap();
+        assert_eq!(text, generated.policy_text, "{setting:?} {requested:?}");
         assert_eq!(text.contains(MARKER), reload, "{setting:?} {requested:?}");
     }
 }
