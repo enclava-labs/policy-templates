@@ -628,6 +628,17 @@ mod tests {
     use chrono::TimeZone;
     use ed25519_dalek::{Signer, SigningKey};
 
+    #[tokio::test]
+    async fn a_refusal_is_a_400_whose_body_is_the_message_verbatim() {
+        // CAP matches `/sign` refusals on this status and plain-text body.
+        let response = AppError(anyhow!("the message")).into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"the message");
+    }
+
     #[test]
     fn owner_rotation_directive_v2_golden_vector() {
         // cap#188 lockstep, party 1: the pinned 308-byte known-answer vector

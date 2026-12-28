@@ -42,7 +42,8 @@ pub struct SignRequest {
     pub org_keyring_blob: String,
     #[serde(default)]
     pub log_encryption: Option<crate::descriptor::LogEncryptionConfig>,
-    /// The variant of the submitted artifact this one is compared with; absent
+    /// The variant of the submitted artifact this one is compared with, by the
+    /// `expected_agent_policy_hash` check in [`sign_verified_policy`]; absent
     /// means this process's `TENANT_INGRESS_RELOAD_MARKER`.
     #[serde(default)]
     pub tenant_ingress_reload: Option<bool>,
@@ -706,7 +707,13 @@ mod tests {
             fixed_time(),
         )
         .unwrap_err();
-        assert!(err.to_string().contains("expected_agent_policy_hash"));
+        // The `/sign` body, verbatim. CAP's `AGENT_POLICY_HASH_REFUSAL`
+        // (crates/enclava-api/src/signing_service.rs) compares it by equality
+        // to retry during a reload-marker rollout: change both together.
+        assert_eq!(
+            err.to_string(),
+            "descriptor expected_agent_policy_hash does not match generated agent policy"
+        );
     }
 
     #[test]
