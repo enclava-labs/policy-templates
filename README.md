@@ -44,7 +44,7 @@ Optional local/dev env:
 
 - `BIND_ADDR` - defaults to `0.0.0.0:8080`.
 - `TENANT_INGRESS_RELOAD_MARKER=1` - with `TENANT_CADDY_TLS_MODE=dns01-broker`,
-  new policies select certificate pickup by Caddy reload. Off by default; see
+  new restricted-profile policies select certificate pickup by Caddy reload. Off by default; see
   "Tenant ingress certificate reload rollout" before setting it.
 - `SIGNING_SERVICE_ALLOW_UNAUTHENTICATED=1` - local-only escape hatch when
   running the service without bearer auth.
@@ -166,7 +166,9 @@ With `TENANT_INGRESS_RELOAD_MARKER=1` (read by the service and by
 `enclava-policy-artifact`, broker TLS mode only) a new agent policy carries
 `# enclava-cap-tenant-ingress: reload-v1` directly after the volume layout
 marker, and allows the tenant-ingress wrapper that reloads Caddy on a renewed
-certificate instead of restarting it (enclava-labs/cap#594).
+certificate instead of restarting it (enclava-labs/cap#594). The reload script
+is used only for the restricted profile; policies for other profiles carry no
+marker and allow the restart script.
 
 - Set it only after every CAP API served by this signing service runs a build
   containing the CAP side of that change. Older builds render the restart

@@ -302,14 +302,33 @@ fn tenant_caddy_tls_mode() -> Result<CaddyTlsMode> {
         .context("TENANT_CADDY_TLS_MODE")
 }
 
-/// Whether new policies select certificate pickup by reload. Needs
-/// `TENANT_INGRESS_RELOAD_MARKER=1` and broker TLS; off by default, because
-/// every CAP API served by this service must render the reload script first.
-fn tenant_ingress_reload_enabled() -> Result<bool> {
+/// Whether this descriptor's policy selects certificate pickup by reload. Needs
+/// `TENANT_INGRESS_RELOAD_MARKER=1`, broker TLS and the restricted profile (the
+/// same choice CAP makes); off by default, because every CAP API served by this
+/// service must render the reload script first.
+fn tenant_ingress_reload_selected(descriptor: &DeploymentDescriptor) -> Result<bool> {
     Ok(
         std::env::var("TENANT_INGRESS_RELOAD_MARKER").as_deref() == Ok("1")
-            && tenant_caddy_tls_mode()? == CaddyTlsMode::Dns01Broker,
+            && tenant_caddy_tls_mode()? == CaddyTlsMode::Dns01Broker
+            && descriptor_uses_restricted_profile(descriptor),
     )
+}
+
+/// The security contexts CAP reads as its restricted profile.
+fn descriptor_uses_restricted_profile(descriptor: &DeploymentDescriptor) -> bool {
+    let oci = &descriptor.oci_runtime_spec;
+    descriptor_has_legacy_unset_security(oci)
+        || (oci.security_context.run_as_user == 10001
+            && oci.security_context.run_as_group == 10001
+            && oci.security_context.read_only_root_fs
+            && !oci.security_context.allow_privilege_escalation
+            && !oci.security_context.privileged
+            && oci
+                .capabilities
+                .drop
+                .iter()
+                .any(|cap| cap.eq_ignore_ascii_case("ALL"))
+            && oci.capabilities.add.is_empty())
 }
 
 fn trustee_kbs_url() -> String {
@@ -530,7 +549,7 @@ impl GenpolicyConfig {
             String::from_utf8(output.stdout).context("genpolicy output is not UTF-8")?;
         let policy_text = normalize_guest_memory_mount_propagation(&policy_text)?;
         Ok(GeneratedAgentPolicy {
-            policy_text: finish_cap_policy(&policy_text)?,
+            policy_text: finish_cap_policy(descriptor, &policy_text)?,
             invocation,
             pod_supplemental_groups: None,
         })
@@ -687,7 +706,7 @@ impl GenpolicyConfig {
             String::from_utf8(output.stdout).context("genpolicy output is not UTF-8")?;
         let policy_text = normalize_guest_memory_mount_propagation(&policy_text)?;
         Ok(GeneratedAgentPolicy {
-            policy_text: finish_cap_policy(&policy_text)?,
+            policy_text: finish_cap_policy(descriptor, &policy_text)?,
             invocation,
             pod_supplemental_groups: effective_groups,
         })
@@ -1701,9 +1720,9 @@ fn remove_service_account_token_mounts(settings: &mut Value) {
     }
 }
 
-fn finish_cap_policy(policy_text: &str) -> Result<String> {
+fn finish_cap_policy(descriptor: &DeploymentDescriptor, policy_text: &str) -> Result<String> {
     let mut policy = normalize_cap_generated_policy(policy_text);
-    if tenant_ingress_reload_enabled()? {
+    if tenant_ingress_reload_selected(descriptor)? {
         policy.insert_str(VOLUME_LAYOUT_MARKER.len(), TENANT_INGRESS_RELOAD_MARKER);
     }
     Ok(policy)
@@ -2687,7 +2706,7 @@ fn attestation_proxy_container_with_amd_kds_base_url(
 
 fn tenant_ingress_container(descriptor: &DeploymentDescriptor) -> Result<Value> {
     let mut container = tenant_ingress_container_for_mode(descriptor, tenant_caddy_tls_mode()?);
-    if tenant_ingress_reload_enabled()? {
+    if tenant_ingress_reload_selected(descriptor)? {
         container["args"][2] = json!(CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT);
     }
     Ok(container)
@@ -4092,29 +4111,67 @@ exit 101
                 .build()
                 .unwrap();
             let config = normalizer_config(binary, std::time::Duration::from_secs(30));
-            let generated = runtime.block_on(config.run(&fixed_descriptor())).unwrap();
-            let manifest: Value =
-                serde_yaml::from_str(&generated.invocation.manifest_yaml).unwrap();
-            let args = &manifest
-                .pointer("/spec/containers")
-                .and_then(Value::as_array)
-                .unwrap()
-                .iter()
-                .find(|container| container["name"] == "tenant-ingress")
-                .unwrap()["args"];
 
-            let layout = "# enclava-cap-volume-layout: guest-memory-v2\n";
-            let marker = "# enclava-cap-tenant-ingress: reload-v1\n";
-            let policy = &generated.policy_text;
-            if expected == "1" {
-                assert!(policy.starts_with(&format!("{layout}{marker}package ")));
-                assert_eq!(args[2], CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT);
-            } else {
-                assert!(policy.starts_with(&format!("{layout}package ")));
-                assert!(!policy.contains(marker));
-                assert_ne!(args[2], CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT);
-                if args[0] == "/bin/sh" {
-                    assert_eq!(args[2], CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT);
+            let restricted = |add: &[&str], uid, read_only, escalation| {
+                let mut descriptor = fixed_descriptor();
+                descriptor.oci_runtime_spec.capabilities = Capabilities {
+                    drop: vec!["ALL".to_string()],
+                    add: add.iter().map(|cap| (*cap).to_string()).collect(),
+                };
+                descriptor.oci_runtime_spec.security_context = SecurityContext {
+                    run_as_user: uid,
+                    run_as_group: uid,
+                    read_only_root_fs: read_only,
+                    allow_privilege_escalation: escalation,
+                    privileged: false,
+                };
+                descriptor
+            };
+            // (profile, descriptor, takes the reload script when switched on)
+            for (profile, descriptor, reload_profile) in [
+                ("unset", fixed_descriptor(), true),
+                ("restricted", restricted(&[], 10001, true, false), true),
+                (
+                    "ssh-relay",
+                    restricted(PLATFORM_MANAGED_SSH_RELAY_CAPS, 0, true, false),
+                    false,
+                ),
+                (
+                    "rootful-sudo",
+                    restricted(ROOTFUL_SUDO_CAPS, 0, false, true),
+                    false,
+                ),
+            ] {
+                let generated = runtime.block_on(config.run(&descriptor)).unwrap();
+                let manifest: Value =
+                    serde_yaml::from_str(&generated.invocation.manifest_yaml).unwrap();
+                let args = &manifest
+                    .pointer("/spec/containers")
+                    .and_then(Value::as_array)
+                    .unwrap()
+                    .iter()
+                    .find(|container| container["name"] == "tenant-ingress")
+                    .unwrap()["args"];
+
+                let layout = "# enclava-cap-volume-layout: guest-memory-v2\n";
+                let marker = "# enclava-cap-tenant-ingress: reload-v1\n";
+                let policy = &generated.policy_text;
+                if expected == "1" && reload_profile {
+                    assert!(
+                        policy.starts_with(&format!("{layout}{marker}package ")),
+                        "{profile}"
+                    );
+                    assert_eq!(args[2], CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT, "{profile}");
+                } else {
+                    assert!(
+                        policy.starts_with(&format!("{layout}package ")),
+                        "{profile}"
+                    );
+                    assert!(!policy.contains(marker), "{profile}");
+                    assert_ne!(args[2], CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT, "{profile}");
+                    if args[0] == "/bin/sh" {
+                        assert_eq!(args[2], CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT, "{profile}");
+                    }
                 }
             }
             return;
