@@ -302,16 +302,32 @@ fn tenant_caddy_tls_mode() -> Result<CaddyTlsMode> {
         .context("TENANT_CADDY_TLS_MODE")
 }
 
-/// Whether this descriptor's policy selects certificate pickup by reload. Needs
-/// `TENANT_INGRESS_RELOAD_MARKER=1`, broker TLS and the restricted profile (the
-/// same choice CAP makes); off by default, because every CAP API served by this
-/// service must render the reload script first.
-fn tenant_ingress_reload_selected(descriptor: &DeploymentDescriptor) -> Result<bool> {
-    Ok(
-        std::env::var("TENANT_INGRESS_RELOAD_MARKER").as_deref() == Ok("1")
-            && tenant_caddy_tls_mode()? == CaddyTlsMode::Dns01Broker
-            && descriptor_uses_restricted_profile(descriptor),
-    )
+/// Whether this policy selects certificate pickup by reload. `requested` is the
+/// variant of an already signed artifact, which CAP states when it asks for the
+/// policy to be regenerated: that variant is generated whatever this process's
+/// environment says. `None` is a new policy, which takes the reload script only
+/// with `TENANT_INGRESS_RELOAD_MARKER=1`. Either way it needs broker TLS and the
+/// restricted profile (the same choice CAP makes), and a request for the reload
+/// script without them is refused.
+fn tenant_ingress_reload_selected(
+    descriptor: &DeploymentDescriptor,
+    requested: Option<bool>,
+) -> Result<bool> {
+    let wanted = requested
+        .unwrap_or_else(|| std::env::var("TENANT_INGRESS_RELOAD_MARKER").as_deref() == Ok("1"));
+    if !wanted {
+        return Ok(false);
+    }
+    let allowed = tenant_caddy_tls_mode()? == CaddyTlsMode::Dns01Broker
+        && descriptor_uses_restricted_profile(descriptor);
+    if !allowed && requested.is_some() {
+        // CAP matches on this code; keep it first.
+        bail!(
+            "tenant_ingress_reload_not_supported: the reload script needs \
+             TENANT_CADDY_TLS_MODE=dns01-broker and the restricted profile"
+        );
+    }
+    Ok(allowed)
 }
 
 /// The security contexts CAP reads as its restricted profile.
@@ -467,7 +483,17 @@ impl GenpolicyConfig {
         descriptor: &DeploymentDescriptor,
         log_encryption: Option<&LogEncryptionConfig>,
     ) -> Result<GenpolicyInvocation> {
-        let manifest_yaml = render_pod_manifest(descriptor, log_encryption)?;
+        let reload = tenant_ingress_reload_selected(descriptor, None)?;
+        self.invocation_for(descriptor, log_encryption, reload)
+    }
+
+    fn invocation_for(
+        &self,
+        descriptor: &DeploymentDescriptor,
+        log_encryption: Option<&LogEncryptionConfig>,
+        reload: bool,
+    ) -> Result<GenpolicyInvocation> {
+        let manifest_yaml = render_pod_manifest(descriptor, log_encryption, reload)?;
         let mut args = vec![
             "-y".to_string(),
             "pod.yaml".to_string(),
@@ -488,7 +514,7 @@ impl GenpolicyConfig {
     }
 
     pub async fn run(&self, descriptor: &DeploymentDescriptor) -> Result<GeneratedAgentPolicy> {
-        self.run_with_log_encryption(descriptor, None).await
+        self.run_with_log_encryption(descriptor, None, None).await
     }
 
     fn permits(&self) -> &tokio::sync::Semaphore {
@@ -503,9 +529,11 @@ impl GenpolicyConfig {
         &self,
         descriptor: &DeploymentDescriptor,
         log_encryption: Option<&LogEncryptionConfig>,
+        tenant_ingress_reload: Option<bool>,
     ) -> Result<GeneratedAgentPolicy> {
         let semaphore = self.permits();
-        let invocation = self.build_invocation_with_log_encryption(descriptor, log_encryption)?;
+        let reload = tenant_ingress_reload_selected(descriptor, tenant_ingress_reload)?;
+        let invocation = self.invocation_for(descriptor, log_encryption, reload)?;
         let dir = tempfile::tempdir().context("creating genpolicy work dir")?;
         let manifest_path = dir.path().join("pod.yaml");
         std::fs::write(&manifest_path, &invocation.manifest_yaml)
@@ -549,7 +577,7 @@ impl GenpolicyConfig {
             String::from_utf8(output.stdout).context("genpolicy output is not UTF-8")?;
         let policy_text = normalize_guest_memory_mount_propagation(&policy_text)?;
         Ok(GeneratedAgentPolicy {
-            policy_text: finish_cap_policy(descriptor, &policy_text)?,
+            policy_text: finish_cap_policy(&policy_text, reload),
             invocation,
             pod_supplemental_groups: None,
         })
@@ -573,13 +601,15 @@ impl GenpolicyConfig {
         descriptor: &DeploymentDescriptor,
         log_encryption: Option<&LogEncryptionConfig>,
         supports_pod_supplemental_groups: bool,
+        tenant_ingress_reload: Option<bool>,
     ) -> Result<GeneratedAgentPolicy> {
         debug_assert!(
             self.discovery_request_cap >= self.total_budget,
             "discovery_request_cap must exceed total_budget (production: 105 s > 90 s)"
         );
         let semaphore = self.permits();
-        let invocation = self.build_invocation_with_log_encryption(descriptor, log_encryption)?;
+        let reload = tenant_ingress_reload_selected(descriptor, tenant_ingress_reload)?;
+        let invocation = self.invocation_for(descriptor, log_encryption, reload)?;
         let dir = tempfile::tempdir().context("creating genpolicy work dir")?;
         let manifest_path = dir.path().join("pod.yaml");
         std::fs::write(&manifest_path, &invocation.manifest_yaml)
@@ -706,7 +736,7 @@ impl GenpolicyConfig {
             String::from_utf8(output.stdout).context("genpolicy output is not UTF-8")?;
         let policy_text = normalize_guest_memory_mount_propagation(&policy_text)?;
         Ok(GeneratedAgentPolicy {
-            policy_text: finish_cap_policy(descriptor, &policy_text)?,
+            policy_text: finish_cap_policy(&policy_text, reload),
             invocation,
             pod_supplemental_groups: effective_groups,
         })
@@ -1720,12 +1750,12 @@ fn remove_service_account_token_mounts(settings: &mut Value) {
     }
 }
 
-fn finish_cap_policy(descriptor: &DeploymentDescriptor, policy_text: &str) -> Result<String> {
+fn finish_cap_policy(policy_text: &str, tenant_ingress_reload: bool) -> String {
     let mut policy = normalize_cap_generated_policy(policy_text);
-    if tenant_ingress_reload_selected(descriptor)? {
+    if tenant_ingress_reload {
         policy.insert_str(VOLUME_LAYOUT_MARKER.len(), TENANT_INGRESS_RELOAD_MARKER);
     }
-    Ok(policy)
+    policy
 }
 
 fn normalize_cap_generated_policy(policy_text: &str) -> String {
@@ -1966,6 +1996,7 @@ fn normalize_privileged_caps_placeholder(policy_text: &str) -> String {
 fn render_pod_manifest(
     descriptor: &DeploymentDescriptor,
     log_encryption: Option<&LogEncryptionConfig>,
+    tenant_ingress_reload: bool,
 ) -> Result<String> {
     // Duplicate resource names are ambiguous here: shape derivation reads the
     // first `memory` limit while ResourceMap serialization keeps the last, so
@@ -1976,7 +2007,7 @@ fn render_pod_manifest(
     let containers = vec![
         app_container(descriptor, log_encryption),
         attestation_proxy_container(descriptor)?,
-        tenant_ingress_container(descriptor)?,
+        tenant_ingress_container(descriptor, tenant_ingress_reload)?,
         enclava_init_container(log_encryption)?,
     ];
     let pod = json!({
@@ -2704,9 +2735,9 @@ fn attestation_proxy_container_with_amd_kds_base_url(
     }))
 }
 
-fn tenant_ingress_container(descriptor: &DeploymentDescriptor) -> Result<Value> {
+fn tenant_ingress_container(descriptor: &DeploymentDescriptor, reload: bool) -> Result<Value> {
     let mut container = tenant_ingress_container_for_mode(descriptor, tenant_caddy_tls_mode()?);
-    if tenant_ingress_reload_selected(descriptor)? {
+    if reload {
         container["args"][2] = json!(CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT);
     }
     Ok(container)
@@ -4009,7 +4040,7 @@ exit 101
                 value: "500m".to_string(),
             },
         ];
-        let err = render_pod_manifest(&descriptor, None).unwrap_err();
+        let err = render_pod_manifest(&descriptor, None, false).unwrap_err();
         assert!(
             err.to_string()
                 .contains("resources.requests contains duplicate resource name 'cpu'"),
@@ -4027,7 +4058,7 @@ exit 101
                 value: "2Gi".to_string(),
             },
         ];
-        let err = render_pod_manifest(&descriptor, None).unwrap_err();
+        let err = render_pod_manifest(&descriptor, None, false).unwrap_err();
         assert!(
             err.to_string()
                 .contains("resources.limits contains duplicate resource name 'ephemeral-storage'"),
@@ -4142,35 +4173,54 @@ exit 101
                     false,
                 ),
             ] {
-                let generated = runtime.block_on(config.run(&descriptor)).unwrap();
-                let manifest: Value =
-                    serde_yaml::from_str(&generated.invocation.manifest_yaml).unwrap();
-                let args = &manifest
-                    .pointer("/spec/containers")
-                    .and_then(Value::as_array)
-                    .unwrap()
-                    .iter()
-                    .find(|container| container["name"] == "tenant-ingress")
-                    .unwrap()["args"];
+                // Requested variant x this process's setting: a stated variant
+                // wins, and an impossible one is refused.
+                for requested in [None, Some(false), Some(true)] {
+                    let result = runtime.block_on(config.run_with_log_encryption(
+                        &descriptor,
+                        None,
+                        requested,
+                    ));
+                    let broker = std::env::var("TENANT_CADDY_TLS_MODE").unwrap() == "dns01-broker";
+                    if requested == Some(true) && !(broker && reload_profile) {
+                        let err = result.unwrap_err().to_string();
+                        assert!(
+                            err.starts_with("tenant_ingress_reload_not_supported:"),
+                            "{profile}: {err}"
+                        );
+                        continue;
+                    }
+                    let generated = result.unwrap();
+                    let reload = requested.unwrap_or(expected == "1" && reload_profile);
+                    let manifest: Value =
+                        serde_yaml::from_str(&generated.invocation.manifest_yaml).unwrap();
+                    let args = &manifest
+                        .pointer("/spec/containers")
+                        .and_then(Value::as_array)
+                        .unwrap()
+                        .iter()
+                        .find(|container| container["name"] == "tenant-ingress")
+                        .unwrap()["args"];
 
-                let layout = "# enclava-cap-volume-layout: guest-memory-v2\n";
-                let marker = "# enclava-cap-tenant-ingress: reload-v1\n";
-                let policy = &generated.policy_text;
-                if expected == "1" && reload_profile {
-                    assert!(
-                        policy.starts_with(&format!("{layout}{marker}package ")),
-                        "{profile}"
-                    );
-                    assert_eq!(args[2], CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT, "{profile}");
-                } else {
-                    assert!(
-                        policy.starts_with(&format!("{layout}package ")),
-                        "{profile}"
-                    );
-                    assert!(!policy.contains(marker), "{profile}");
-                    assert_ne!(args[2], CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT, "{profile}");
-                    if args[0] == "/bin/sh" {
-                        assert_eq!(args[2], CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT, "{profile}");
+                    let layout = "# enclava-cap-volume-layout: guest-memory-v2\n";
+                    let marker = "# enclava-cap-tenant-ingress: reload-v1\n";
+                    let policy = &generated.policy_text;
+                    if reload {
+                        assert!(
+                            policy.starts_with(&format!("{layout}{marker}package ")),
+                            "{profile}"
+                        );
+                        assert_eq!(args[2], CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT, "{profile}");
+                    } else {
+                        assert!(
+                            policy.starts_with(&format!("{layout}package ")),
+                            "{profile}"
+                        );
+                        assert!(!policy.contains(marker), "{profile}");
+                        assert_ne!(args[2], CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT, "{profile}");
+                        if args[0] == "/bin/sh" {
+                            assert_eq!(args[2], CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT, "{profile}");
+                        }
                     }
                 }
             }
@@ -4205,7 +4255,8 @@ exit 101
     #[test]
     fn enclava_tools_manifest_is_an_init_container_like_live_cap_manifest() {
         let manifest: Value =
-            serde_yaml::from_str(&render_pod_manifest(&fixed_descriptor(), None).unwrap()).unwrap();
+            serde_yaml::from_str(&render_pod_manifest(&fixed_descriptor(), None, false).unwrap())
+                .unwrap();
         let init_containers = manifest
             .pointer("/spec/initContainers")
             .and_then(Value::as_array)
@@ -4273,9 +4324,10 @@ exit 101
             public_key_sha256: "sha256:Zmh6rfhivXdsj8GLjp-OIAiXFIVu4jOzkCpZHQ1fKSU".to_string(),
         };
         let descriptor = fixed_descriptor();
-        let manifest: Value =
-            serde_yaml::from_str(&render_pod_manifest(&descriptor, Some(&log_encryption)).unwrap())
-                .unwrap();
+        let manifest: Value = serde_yaml::from_str(
+            &render_pod_manifest(&descriptor, Some(&log_encryption), false).unwrap(),
+        )
+        .unwrap();
         let containers = manifest
             .pointer("/spec/containers")
             .and_then(Value::as_array)
@@ -4398,7 +4450,8 @@ exit 101
     #[test]
     fn enclava_init_env_matches_live_cap_sidecar_contract() {
         let manifest: Value =
-            serde_yaml::from_str(&render_pod_manifest(&fixed_descriptor(), None).unwrap()).unwrap();
+            serde_yaml::from_str(&render_pod_manifest(&fixed_descriptor(), None, false).unwrap())
+                .unwrap();
         let containers = manifest
             .pointer("/spec/containers")
             .and_then(Value::as_array)
@@ -4526,7 +4579,7 @@ exit 101
         let mut descriptor = fixed_descriptor();
         descriptor.independent_verification = true;
         let manifest: Value =
-            serde_yaml::from_str(&render_pod_manifest(&descriptor, None).unwrap()).unwrap();
+            serde_yaml::from_str(&render_pod_manifest(&descriptor, None, false).unwrap()).unwrap();
         let proxy = manifest
             .pointer("/spec/containers")
             .and_then(Value::as_array)
@@ -4831,7 +4884,7 @@ exit 101
             },
         ];
 
-        let manifest = render_pod_manifest(&descriptor, None).unwrap();
+        let manifest = render_pod_manifest(&descriptor, None, false).unwrap();
 
         assert!(manifest.contains("mountPath: /state"));
         assert_eq!(manifest.matches("mountPath: /data").count(), 1);
@@ -4842,7 +4895,7 @@ exit 101
     fn auto_unlock_descriptor_renders_auto_unlock_proxy_mode() {
         let mut descriptor = fixed_descriptor();
         descriptor.unlock_mode = "auto".to_string();
-        let manifest = render_pod_manifest(&descriptor, None).unwrap();
+        let manifest = render_pod_manifest(&descriptor, None, false).unwrap();
         assert!(manifest.contains("name: STORAGE_OWNERSHIP_MODE"));
         assert!(manifest.contains("value: auto-unlock"));
     }
@@ -4851,7 +4904,7 @@ exit 101
     fn invalid_unlock_mode_is_rejected() {
         let mut descriptor = fixed_descriptor();
         descriptor.unlock_mode = "manual".to_string();
-        let err = render_pod_manifest(&descriptor, None).unwrap_err();
+        let err = render_pod_manifest(&descriptor, None, false).unwrap_err();
         assert!(err.to_string().contains("descriptor.unlock_mode"));
     }
 
@@ -5091,7 +5144,7 @@ allow_storages(p_storages, i_storages, bundle_id, sandbox_id) if {
             runtime.block_on(config.run(&descriptor)),
             runtime.block_on(async {
                 config
-                    .run_with_log_encryption(&descriptor, Some(&log_encryption))
+                    .run_with_log_encryption(&descriptor, Some(&log_encryption), None)
                     .await
             }),
         ]
@@ -6221,7 +6274,7 @@ exit 101
         let generated = current_thread_runtime()
             .block_on(async {
                 config
-                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true)
+                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true, None)
                     .await
             })
             .expect("the discovery retry succeeds");
@@ -6299,7 +6352,7 @@ exit 101
         let generated = current_thread_runtime()
             .block_on(async {
                 config
-                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true)
+                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true, None)
                     .await
             })
             .expect("both deltas discovered");
@@ -6333,7 +6386,7 @@ exit 101
         let error = current_thread_runtime()
             .block_on(async {
                 config
-                    .run_with_pod_group_discovery(&fixed_descriptor(), None, false)
+                    .run_with_pod_group_discovery(&fixed_descriptor(), None, false, None)
                     .await
             })
             .expect_err("legacy capability: typed error, no repair");
@@ -6555,7 +6608,7 @@ exit 101
         let error = current_thread_runtime()
             .block_on(async {
                 config
-                    .run_with_pod_group_discovery(&descriptor, None, true)
+                    .run_with_pod_group_discovery(&descriptor, None, true, None)
                     .await
             })
             .expect_err("declared groups: no silent repair");
@@ -6600,7 +6653,7 @@ exit 101
         let error = current_thread_runtime()
             .block_on(async {
                 config
-                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true)
+                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true, None)
                     .await
             })
             .expect_err("unrelated failure surfaces unchanged");
@@ -6626,7 +6679,7 @@ exit 101
             let error = current_thread_runtime()
                 .block_on(async {
                     config
-                        .run_with_pod_group_discovery(&fixed_descriptor(), None, true)
+                        .run_with_pod_group_discovery(&fixed_descriptor(), None, true, None)
                         .await
                 })
                 .expect_err("malformed recommendation fails closed");
@@ -6658,7 +6711,7 @@ exit 101
         let error = current_thread_runtime()
             .block_on(async {
                 config
-                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true)
+                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true, None)
                     .await
             })
             .expect_err("the stalling discovery retry is killed by the request deadline");
@@ -6694,14 +6747,14 @@ exit 101
         let legacy = current_thread_runtime()
             .block_on(async {
                 config
-                    .run_with_log_encryption(&fixed_descriptor(), None)
+                    .run_with_log_encryption(&fixed_descriptor(), None, None)
                     .await
             })
             .expect("legacy path");
         let discovery = current_thread_runtime()
             .block_on(async {
                 config
-                    .run_with_pod_group_discovery(&fixed_descriptor(), None, false)
+                    .run_with_pod_group_discovery(&fixed_descriptor(), None, false, None)
                     .await
             })
             .expect("legacy request through the discovery entry point");
@@ -6802,7 +6855,7 @@ exit 101
         let generated = current_thread_runtime()
             .block_on(async {
                 config
-                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true)
+                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true, None)
                     .await
             })
             .expect("the discovery re-run succeeds");
@@ -6850,7 +6903,7 @@ exit 101
         let generated = current_thread_runtime()
             .block_on(async {
                 config
-                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true)
+                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true, None)
                     .await
             })
             .expect("attempt 2 with the anonymous config succeeds");
@@ -6874,7 +6927,7 @@ exit 101
         let error = current_thread_runtime()
             .block_on(async {
                 config
-                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true)
+                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true, None)
                     .await
             })
             .expect_err("both attempts fail: today's generic error");
@@ -6922,7 +6975,7 @@ exit 101
         let error = current_thread_runtime()
             .block_on(async {
                 config
-                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true)
+                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true, None)
                     .await
             })
             .expect_err("the stalling re-run is killed inside the cap");
@@ -7014,7 +7067,7 @@ exit 101
         let error = current_thread_runtime()
             .block_on(async {
                 config
-                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true)
+                    .run_with_pod_group_discovery(&fixed_descriptor(), None, true, None)
                     .await
             })
             .expect_err("the third run is killed inside the cap");
@@ -7082,7 +7135,7 @@ exit 101
         let error = current_thread_runtime()
             .block_on(async {
                 config
-                    .run_with_log_encryption(&fixed_descriptor(), None)
+                    .run_with_log_encryption(&fixed_descriptor(), None, None)
                     .await
             })
             .expect_err("the stalled child hits the budget");

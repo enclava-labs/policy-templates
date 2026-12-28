@@ -42,6 +42,10 @@ pub struct SignRequest {
     pub org_keyring_blob: String,
     #[serde(default)]
     pub log_encryption: Option<crate::descriptor::LogEncryptionConfig>,
+    /// The variant of the submitted artifact this one is compared with; absent
+    /// means this process's `TENANT_INGRESS_RELOAD_MARKER`.
+    #[serde(default)]
+    pub tenant_ingress_reload: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -519,6 +523,7 @@ mod tests {
             customer_descriptor_blob: String::new(),
             org_keyring_blob: String::new(),
             log_encryption: None,
+            tenant_ingress_reload: None,
         }
     }
 
@@ -538,6 +543,7 @@ mod tests {
             customer_descriptor_blob: B64.encode(serde_json::to_vec(&descriptor_envelope).unwrap()),
             org_keyring_blob: B64.encode(serde_json::to_vec(&keyring_envelope).unwrap()),
             log_encryption: None,
+            tenant_ingress_reload: None,
         };
 
         let decoded = decode_signing_blobs(&req).unwrap();

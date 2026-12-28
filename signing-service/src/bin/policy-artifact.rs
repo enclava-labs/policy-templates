@@ -44,7 +44,11 @@ fn main() -> Result<()> {
     // dropped, which drops the Child (kill_on_drop) AND fires the
     // process-group guard's Drop — the child and its helpers are
     // TERMed before the CLI exits with an interrupted status.
-    let generation = async { GenpolicyConfig::from_env().run(&inputs.descriptor).await };
+    let generation = async {
+        GenpolicyConfig::from_env()
+            .run_with_log_encryption(&inputs.descriptor, None, request.tenant_ingress_reload)
+            .await
+    };
     let generated_agent_policy = runtime.block_on(async {
         tokio::select! {
             result = generation => result,
