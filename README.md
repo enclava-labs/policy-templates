@@ -43,6 +43,9 @@ Required production env:
 Optional local/dev env:
 
 - `BIND_ADDR` - defaults to `0.0.0.0:8080`.
+- `TENANT_INGRESS_RELOAD_MARKER=1` - with `TENANT_CADDY_TLS_MODE=dns01-broker`,
+  new policies select certificate pickup by Caddy reload. Off by default; see
+  "Tenant ingress certificate reload rollout" before setting it.
 - `SIGNING_SERVICE_ALLOW_UNAUTHENTICATED=1` - local-only escape hatch when
   running the service without bearer auth.
 - `ENABLE_PLATFORM_POLICY_SIGNING=1` plus
@@ -156,6 +159,23 @@ named by `metadata.descriptor_signing_pubkey`. CAP can then verify and transport
 that artifact without calling `POST /sign`. Prefer the environment variable for
 the signing seed in CI so the seed is not exposed through shell history or the
 process list.
+
+## Tenant ingress certificate reload rollout
+
+With `TENANT_INGRESS_RELOAD_MARKER=1` (read by the service and by
+`enclava-policy-artifact`, broker TLS mode only) a new agent policy carries
+`# enclava-cap-tenant-ingress: reload-v1` directly after the volume layout
+marker, and allows the tenant-ingress wrapper that reloads Caddy on a renewed
+certificate instead of restarting it (enclava-labs/cap#594).
+
+- Set it only after every CAP API served by this signing service runs a build
+  containing the CAP side of that change. Older builds render the restart
+  script, which the marked policy does not allow.
+- After marked deployments exist, rolling CAP back below that build breaks
+  their re-renders. Rollback builds must keep marker support.
+- Existing apps get the new behaviour at their next signed deployment.
+- Unmarked policies stay valid. Unsetting the variable returns new policies to
+  the restart script and leaves already signed ones as they are.
 
 ## Release Requirements
 
