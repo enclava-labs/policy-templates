@@ -91,6 +91,157 @@ const CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT: &str = concat!(
     "  sleep 5\n",
     "done"
 );
+// The one line CAP reads to select the reload script, directly after the volume
+// layout marker, which stays first.
+const VOLUME_LAYOUT_MARKER: &str = "# enclava-cap-volume-layout: guest-memory-v2\n";
+const TENANT_INGRESS_RELOAD_MARKER: &str = "# enclava-cap-tenant-ingress: reload-v1\n";
+// CAP's CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT, byte for byte (a test pins the
+// SHA-256): the guest rejects a container whose args differ from the policy.
+const CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT: &str = concat!(
+    "trap 'exit 0' TERM INT\n",
+    "i=0\n",
+    "while [ \"$i\" -lt 300 ]; do\n",
+    "  if [ -r '/run/enclava/caddy-runtime/certificates/tls.crt' ] && [ -r '/run/enclava/caddy-runtime/certificates/tls.key' ]; then break; fi\n",
+    "  if [ \"$i\" = 0 ] || [ $((i % 10)) -eq 0 ]; then echo 'tenant-ingress waiting for TLS certificate handoff' >&2; fi\n",
+    "  i=$((i + 1))\n",
+    "  sleep 1\n",
+    "done\n",
+    "if [ ! -r '/run/enclava/caddy-runtime/certificates/tls.crt' ] || [ ! -r '/run/enclava/caddy-runtime/certificates/tls.key' ]; then echo 'tenant-ingress TLS certificate handoff missing or unreadable' >&2; exit 1; fi\n",
+    "src=/etc/caddy/Caddyfile\n",
+    "run=/tmp/enclava-caddy\n",
+    "admin=\"unix/$run/admin.sock\"\n",
+    "certstamp() { cat '/run/enclava/caddy-runtime/certificates/tls.crt' 2>/dev/null || echo none; }\n",
+    "first_pem() { awk '/BEGIN CERTIFICATE/{f=1;next} /END CERTIFICATE/{if(f)exit} f{printf \"%s\",$1}'; }\n",
+    "file_leaf() { first_pem < '/run/enclava/caddy-runtime/certificates/tls.crt'; }\n",
+    "# The leaf the listener serves for the first site. The requested path is\n",
+    "# answered by the attestation proxy, not by the app.\n",
+    "served_certs() {\n",
+    "  site=$(sed -n 's/^\\([a-z0-9.-]*:[0-9]*\\)[, ].*{$/\\1/p' \"$cfg\" | sed -n 1p)\n",
+    "  curl -ks --noproxy '*' --head --max-time 10 --connect-to \"$site:127.0.0.1:${site##*:}\" -o /dev/null -w '%{certs}' \"https://$site/.well-known/confidential/tls-check\" 2>/dev/null\n",
+    "}\n",
+    "# One failed handshake proves nothing; try up to three times.\n",
+    "probe() {\n",
+    "  for i in 1 2 3; do\n",
+    "    certs=$(served_certs) || true\n",
+    "    served=$(printf '%s\\n' \"$certs\" | first_pem)\n",
+    "    if [ -n \"$served\" ]; then return 0; fi\n",
+    "    if [ \"$i\" != 3 ]; then sleep 2; fi\n",
+    "  done\n",
+    "}\n",
+    "# True when the served leaf expires within a day.\n",
+    "expiring() {\n",
+    "  end=$(printf '%s\\n' \"$certs\" | sed -n 's/^Expire date:\\(.*\\)$/\\1/p' | sed -n 1p)\n",
+    "  [ -n \"$end\" ] || return 1\n",
+    "  at=$(date -u -D '%b %d %H:%M:%S %Y GMT' -d \"$end\" +%s 2>/dev/null) || return 1\n",
+    "  [ $((at - $(date +%s))) -lt 86400 ]\n",
+    "}\n",
+    "# Text is checked and run from memory, so both see the same bytes.\n",
+    "admin_disabled() { printf '%s\\n' \"$1\" | /usr/bin/caddy adapt --config /dev/stdin --adapter caddyfile 2>/dev/null | grep -qF '\"admin\":{\"disabled\":true'; }\n",
+    "valid_text() { printf '%s\\n' \"$1\" | /usr/bin/caddy validate --config /dev/stdin --adapter caddyfile >/dev/null 2>&1; }\n",
+    "# Replaces the running copy only with one that passed both checks.\n",
+    "prepare() {\n",
+    "  if ! mkdir -p -m 700 \"$run\"; then echo 'tenant-ingress cannot create its runtime directory' >&2; return 1; fi\n",
+    "  if [ \"$(grep -cx '  admin off' \"$src\")\" != 1 ]; then echo \"tenant-ingress expected one 'admin off' line in the Caddyfile\" >&2; return 1; fi\n",
+    "  sed -e \"s|^  admin off\\$|  admin $admin|\" \\\n",
+    "    -e 's|^\\( *\\)\\(reverse_proxy .*\\)$|\\1\\2 {\\n\\1  stream_close_delay 24h\\n\\1}|' \\\n",
+    "    \"$src\" > \"$run/Caddyfile.next\" || return 1\n",
+    "  if ! /usr/bin/caddy adapt --config \"$run/Caddyfile.next\" --adapter caddyfile 2>/dev/null | grep -qF \"\\\"admin\\\":{\\\"listen\\\":\\\"$admin\\\",\\\"config\\\":{\\\"persist\\\":false}}\"; then echo 'tenant-ingress admin endpoint is not the expected Unix socket' >&2; return 1; fi\n",
+    "  mv \"$run/Caddyfile.next\" \"$run/Caddyfile\"\n",
+    "}\n",
+    "valid() { /usr/bin/caddy validate --config \"$1\" --adapter caddyfile >/dev/null 2>&1; }\n",
+    "# 0: the new certificate is served. 1: keep caddy, retry later. 2: restart.\n",
+    "pickup() {\n",
+    "  if [ \"$mode\" = reload ] && [ \"$(cat \"$src\")\" != \"$source\" ]; then\n",
+    "    source=$(cat \"$src\")\n",
+    "    prepare || echo 'tenant-ingress keeping the last checked Caddyfile copy' >&2\n",
+    "  fi\n",
+    "  if [ \"$mode\" = restart ]; then\n",
+    "    text=$(cat \"$src\")\n",
+    "    if admin_disabled \"$text\" && valid_text \"$text\"; then return 2; fi\n",
+    "    echo 'tenant-ingress new TLS certificate or config rejected; keeping the running caddy' >&2\n",
+    "    return 1\n",
+    "  fi\n",
+    "  if ! valid \"$cfg\"; then echo 'tenant-ingress new TLS certificate or config rejected; keeping the running caddy' >&2; return 1; fi\n",
+    "  timeout -s KILL 60 /usr/bin/caddy reload --force --config \"$cfg\" --adapter caddyfile --address \"$admin\" >/dev/null 2>&1 || true\n",
+    "  leaf=$(file_leaf)\n",
+    "  probe\n",
+    "  if [ -n \"$leaf\" ] && [ \"$served\" = \"$leaf\" ]; then echo 'tenant-ingress serving the new TLS certificate' >&2; return 0; fi\n",
+    "  if [ -z \"$served\" ]; then echo 'tenant-ingress caddy is not serving after reload; restarting' >&2; return 2; fi\n",
+    "  failures=$((failures + 1))\n",
+    "  if [ \"$failures\" -ge 3 ] || expiring; then echo 'tenant-ingress new TLS certificate not served after reload; restarting caddy' >&2; return 2; fi\n",
+    "  echo 'tenant-ingress new TLS certificate not served after reload; keeping the running caddy' >&2\n",
+    "  return 1\n",
+    "}\n",
+    "# Consecutive starts with the admin socket that did not stay up.\n",
+    "failed_starts=0\n",
+    "while true; do\n",
+    "  rc=0\n",
+    "  ticks=0\n",
+    "  source=$(cat \"$src\")\n",
+    "  mode=reload\n",
+    "  cfg=$run/Caddyfile\n",
+    "  if [ \"$failed_starts\" -ge 3 ] && admin_disabled \"$source\"; then\n",
+    "    mode=restart\n",
+    "  elif ! prepare; then\n",
+    "    if [ -e \"$cfg\" ]; then\n",
+    "      echo 'tenant-ingress keeping the last checked Caddyfile copy' >&2\n",
+    "    elif admin_disabled \"$source\"; then\n",
+    "      mode=restart\n",
+    "    else\n",
+    "      echo 'tenant-ingress not starting caddy: the Caddyfile does not disable the admin endpoint' >&2\n",
+    "      mode=none\n",
+    "    fi\n",
+    "  fi\n",
+    "  if [ \"$mode\" = restart ]; then\n",
+    "    echo 'tenant-ingress picking up TLS certificates by restart only' >&2\n",
+    "    cfg=/dev/stdin\n",
+    "  fi\n",
+    "  if [ \"$mode\" != none ] && printf '%s\\n' \"$source\" | /usr/bin/caddy validate --config \"$cfg\" --adapter caddyfile; then\n",
+    "    stamp=$(certstamp)\n",
+    "    rm -f \"$run/admin.sock\" || true\n",
+    "    printf '%s\\n' \"$source\" | /usr/bin/caddy run --config \"$cfg\" --adapter caddyfile &\n",
+    "    caddy_pid=$!\n",
+    "    due=60\n",
+    "    backoff=60\n",
+    "    failures=0\n",
+    "    while kill -0 \"$caddy_pid\" 2>/dev/null; do\n",
+    "      ticks=$((ticks + 1))\n",
+    "      if [ \"$ticks\" -ge \"$due\" ]; then\n",
+    "        due=$((ticks + 60))\n",
+    "        next=$(certstamp)\n",
+    "        if [ \"$next\" != \"$stamp\" ]; then\n",
+    "          result=0\n",
+    "          pickup || result=$?\n",
+    "          if [ \"$result\" = 0 ]; then\n",
+    "            stamp=$next\n",
+    "            backoff=60\n",
+    "            failures=0\n",
+    "          elif [ \"$result\" = 1 ]; then\n",
+    "            due=$((ticks + backoff))\n",
+    "            backoff=$((backoff * 2))\n",
+    "            if [ \"$backoff\" -gt 960 ]; then backoff=960; fi\n",
+    "          else\n",
+    "            kill \"$caddy_pid\" 2>/dev/null || true\n",
+    "            n=0\n",
+    "            while kill -0 \"$caddy_pid\" 2>/dev/null && [ \"$n\" -lt 30 ]; do n=$((n + 1)); sleep 1; done\n",
+    "            kill -9 \"$caddy_pid\" 2>/dev/null || true\n",
+    "            break\n",
+    "          fi\n",
+    "        fi\n",
+    "      fi\n",
+    "      sleep 1\n",
+    "    done\n",
+    "    wait \"$caddy_pid\" || rc=$?\n",
+    "  else\n",
+    "    rc=$?\n",
+    "  fi\n",
+    "  if [ \"$mode\" = reload ]; then\n",
+    "    if [ \"$ticks\" -lt 10 ]; then failed_starts=$((failed_starts + 1)); else failed_starts=0; fi\n",
+    "  fi\n",
+    "  echo \"tenant-ingress caddy exited rc=$rc; restarting in 5s\" >&2\n",
+    "  sleep 5\n",
+    "done"
+);
 const CAP_CONFIG_READY_MARKER: &str = "/state/.enclava/luks-ready";
 const CAP_CONFIG_FILE_GID: &str = "10001";
 const PLATFORM_MANAGED_SSH_RELAY_CAPS: &[&str] =
@@ -149,6 +300,35 @@ fn tenant_caddy_tls_mode() -> Result<CaddyTlsMode> {
         .parse::<CaddyTlsMode>()
         .map_err(anyhow::Error::msg)
         .context("TENANT_CADDY_TLS_MODE")
+}
+
+/// Whether this descriptor's policy selects certificate pickup by reload. Needs
+/// `TENANT_INGRESS_RELOAD_MARKER=1`, broker TLS and the restricted profile (the
+/// same choice CAP makes); off by default, because every CAP API served by this
+/// service must render the reload script first.
+fn tenant_ingress_reload_selected(descriptor: &DeploymentDescriptor) -> Result<bool> {
+    Ok(
+        std::env::var("TENANT_INGRESS_RELOAD_MARKER").as_deref() == Ok("1")
+            && tenant_caddy_tls_mode()? == CaddyTlsMode::Dns01Broker
+            && descriptor_uses_restricted_profile(descriptor),
+    )
+}
+
+/// The security contexts CAP reads as its restricted profile.
+fn descriptor_uses_restricted_profile(descriptor: &DeploymentDescriptor) -> bool {
+    let oci = &descriptor.oci_runtime_spec;
+    descriptor_has_legacy_unset_security(oci)
+        || (oci.security_context.run_as_user == 10001
+            && oci.security_context.run_as_group == 10001
+            && oci.security_context.read_only_root_fs
+            && !oci.security_context.allow_privilege_escalation
+            && !oci.security_context.privileged
+            && oci
+                .capabilities
+                .drop
+                .iter()
+                .any(|cap| cap.eq_ignore_ascii_case("ALL"))
+            && oci.capabilities.add.is_empty())
 }
 
 fn trustee_kbs_url() -> String {
@@ -369,7 +549,7 @@ impl GenpolicyConfig {
             String::from_utf8(output.stdout).context("genpolicy output is not UTF-8")?;
         let policy_text = normalize_guest_memory_mount_propagation(&policy_text)?;
         Ok(GeneratedAgentPolicy {
-            policy_text: normalize_cap_generated_policy(&policy_text),
+            policy_text: finish_cap_policy(descriptor, &policy_text)?,
             invocation,
             pod_supplemental_groups: None,
         })
@@ -526,7 +706,7 @@ impl GenpolicyConfig {
             String::from_utf8(output.stdout).context("genpolicy output is not UTF-8")?;
         let policy_text = normalize_guest_memory_mount_propagation(&policy_text)?;
         Ok(GeneratedAgentPolicy {
-            policy_text: normalize_cap_generated_policy(&policy_text),
+            policy_text: finish_cap_policy(descriptor, &policy_text)?,
             invocation,
             pod_supplemental_groups: effective_groups,
         })
@@ -1540,6 +1720,14 @@ fn remove_service_account_token_mounts(settings: &mut Value) {
     }
 }
 
+fn finish_cap_policy(descriptor: &DeploymentDescriptor, policy_text: &str) -> Result<String> {
+    let mut policy = normalize_cap_generated_policy(policy_text);
+    if tenant_ingress_reload_selected(descriptor)? {
+        policy.insert_str(VOLUME_LAYOUT_MARKER.len(), TENANT_INGRESS_RELOAD_MARKER);
+    }
+    Ok(policy)
+}
+
 fn normalize_cap_generated_policy(policy_text: &str) -> String {
     let normalized = normalize_cap_sandbox_pidns(policy_text);
     let normalized = normalize_rootfs_propagation(&normalized);
@@ -1551,7 +1739,7 @@ fn normalize_cap_generated_policy(policy_text: &str) -> String {
     // v2 = bootstrap Memory volumes plus, when log encryption is enabled, a
     // Memory logs mountpoint bind-bound to the encrypted state PVC.
     format!(
-        "# enclava-cap-volume-layout: guest-memory-v2\n{}",
+        "{VOLUME_LAYOUT_MARKER}{}",
         normalize_privileged_caps_placeholder(&normalized)
     )
 }
@@ -2517,10 +2705,11 @@ fn attestation_proxy_container_with_amd_kds_base_url(
 }
 
 fn tenant_ingress_container(descriptor: &DeploymentDescriptor) -> Result<Value> {
-    Ok(tenant_ingress_container_for_mode(
-        descriptor,
-        tenant_caddy_tls_mode()?,
-    ))
+    let mut container = tenant_ingress_container_for_mode(descriptor, tenant_caddy_tls_mode()?);
+    if tenant_ingress_reload_selected(descriptor)? {
+        container["args"][2] = json!(CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT);
+    }
+    Ok(container)
 }
 
 fn tenant_ingress_container_for_mode(
@@ -2770,6 +2959,7 @@ mod tests {
     use crate::descriptor::{
         tests::fixed_descriptor, Capabilities, EnvVar, Mount, SecurityContext,
     };
+    use sha2::{Digest, Sha256};
     #[allow(unused_imports)]
     use std::process::Command;
 
@@ -3889,6 +4079,127 @@ exit 101
         assert!(script.contains("certstamp"));
         assert!(script.contains("kill \"$caddy_pid\" 2>/dev/null || true"));
         assert!(script.contains("kill -9 \"$caddy_pid\" 2>/dev/null || true"));
+    }
+
+    #[test]
+    fn tenant_ingress_reload_script_matches_cap() {
+        // Same pin as CAP's manifest_containers_test: change both together.
+        assert_eq!(CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT.len(), 6576);
+        assert_eq!(
+            hex::encode(Sha256::digest(CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT)),
+            "9b22e2edf5be955011219153506c7cc6239219593215497159f549953f4678bc"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tenant_ingress_reload_marker_is_off_unless_switched_on() {
+        // The setting is process environment, so each case runs this test
+        // again in a child process with its own.
+        const NAME: &str =
+            "genpolicy::tests::tenant_ingress_reload_marker_is_off_unless_switched_on";
+        if let Ok(expected) = std::env::var("EXPECT_TENANT_INGRESS_RELOAD") {
+            let work = tempfile::tempdir().unwrap();
+            let output = work.path().join("policy.rego");
+            fs::write(&output, synthetic_memory_policy()).unwrap();
+            let binary = write_fake_genpolicy(
+                work.path(),
+                &format!("#!/bin/sh\ncat '{}'\n", output.display()),
+            );
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let config = normalizer_config(binary, std::time::Duration::from_secs(30));
+
+            let restricted = |add: &[&str], uid, read_only, escalation| {
+                let mut descriptor = fixed_descriptor();
+                descriptor.oci_runtime_spec.capabilities = Capabilities {
+                    drop: vec!["ALL".to_string()],
+                    add: add.iter().map(|cap| (*cap).to_string()).collect(),
+                };
+                descriptor.oci_runtime_spec.security_context = SecurityContext {
+                    run_as_user: uid,
+                    run_as_group: uid,
+                    read_only_root_fs: read_only,
+                    allow_privilege_escalation: escalation,
+                    privileged: false,
+                };
+                descriptor
+            };
+            // (profile, descriptor, takes the reload script when switched on)
+            for (profile, descriptor, reload_profile) in [
+                ("unset", fixed_descriptor(), true),
+                ("restricted", restricted(&[], 10001, true, false), true),
+                (
+                    "ssh-relay",
+                    restricted(PLATFORM_MANAGED_SSH_RELAY_CAPS, 0, true, false),
+                    false,
+                ),
+                (
+                    "rootful-sudo",
+                    restricted(ROOTFUL_SUDO_CAPS, 0, false, true),
+                    false,
+                ),
+            ] {
+                let generated = runtime.block_on(config.run(&descriptor)).unwrap();
+                let manifest: Value =
+                    serde_yaml::from_str(&generated.invocation.manifest_yaml).unwrap();
+                let args = &manifest
+                    .pointer("/spec/containers")
+                    .and_then(Value::as_array)
+                    .unwrap()
+                    .iter()
+                    .find(|container| container["name"] == "tenant-ingress")
+                    .unwrap()["args"];
+
+                let layout = "# enclava-cap-volume-layout: guest-memory-v2\n";
+                let marker = "# enclava-cap-tenant-ingress: reload-v1\n";
+                let policy = &generated.policy_text;
+                if expected == "1" && reload_profile {
+                    assert!(
+                        policy.starts_with(&format!("{layout}{marker}package ")),
+                        "{profile}"
+                    );
+                    assert_eq!(args[2], CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT, "{profile}");
+                } else {
+                    assert!(
+                        policy.starts_with(&format!("{layout}package ")),
+                        "{profile}"
+                    );
+                    assert!(!policy.contains(marker), "{profile}");
+                    assert_ne!(args[2], CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT, "{profile}");
+                    if args[0] == "/bin/sh" {
+                        assert_eq!(args[2], CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT, "{profile}");
+                    }
+                }
+            }
+            return;
+        }
+
+        for (setting, mode, expected) in [
+            (None, "dns01-broker", "0"),
+            (Some("0"), "dns01-broker", "0"),
+            (Some("1"), "dns01-broker", "1"),
+            (Some("1"), "acme", "0"),
+        ] {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args([NAME, "--exact"])
+                .env("EXPECT_TENANT_INGRESS_RELOAD", expected)
+                .env("TENANT_CADDY_TLS_MODE", mode)
+                .env_remove("TENANT_INGRESS_RELOAD_MARKER");
+            if let Some(setting) = setting {
+                child.env("TENANT_INGRESS_RELOAD_MARKER", setting);
+            }
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{setting:?} {mode}: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]
