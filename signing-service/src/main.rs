@@ -121,6 +121,10 @@ struct AgentPolicyRequest {
     /// error carrying the missing groups.
     #[serde(default)]
     supports_pod_supplemental_groups: bool,
+    /// The variant of the submitted artifact CAP wants regenerated; absent
+    /// means a new policy under this service's `TENANT_INGRESS_RELOAD_MARKER`.
+    #[serde(default)]
+    tenant_ingress_reload: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -255,6 +259,7 @@ async fn generate_agent_policy(
             &req.descriptor,
             req.log_encryption.as_ref(),
             req.supports_pod_supplemental_groups,
+            req.tenant_ingress_reload,
         )
         .await?;
     let agent_policy_sha256 = hex::encode(Sha256::digest(generated.policy_text.as_bytes()));
@@ -290,7 +295,11 @@ async fn sign_policy(
     let inputs = verify_signing_inputs(blobs, &owner.owner_pubkey)?;
     let generated_agent_policy = state
         .genpolicy
-        .run_with_log_encryption(&inputs.descriptor, req.log_encryption.as_ref())
+        .run_with_log_encryption(
+            &inputs.descriptor,
+            req.log_encryption.as_ref(),
+            req.tenant_ingress_reload,
+        )
         .await?;
     tracing::info!(
         genpolicy_version = %generated_agent_policy.invocation.version_pin,
@@ -1015,6 +1024,26 @@ mod tests {
             &stranger,
             &replacement
         ));
+    }
+
+    #[test]
+    fn a_request_without_a_stated_variant_leaves_it_to_the_setting() {
+        // An older CAP sends neither request with the field.
+        let sign = serde_json::json!({
+            "app_id": Uuid::nil(), "deploy_id": Uuid::nil(), "platform_release_version": "p",
+            "customer_descriptor_blob": "", "org_keyring_blob": "",
+        });
+        let read = |value: &serde_json::Value| {
+            serde_json::from_value::<SignRequest>(value.clone())
+                .unwrap()
+                .tenant_ingress_reload
+        };
+        assert_eq!(read(&sign), None);
+        for stated in [true, false] {
+            let mut sign = sign.clone();
+            sign["tenant_ingress_reload"] = stated.into();
+            assert_eq!(read(&sign), Some(stated));
+        }
     }
 
     #[test]

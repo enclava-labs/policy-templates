@@ -162,19 +162,33 @@ process list.
 
 ## Tenant ingress certificate reload rollout
 
-With `TENANT_INGRESS_RELOAD_MARKER=1` (read by the service and by
-`enclava-policy-artifact`, broker TLS mode only) a new agent policy carries
-`# enclava-cap-tenant-ingress: reload-v1` directly after the volume layout
-marker, and allows the tenant-ingress wrapper that reloads Caddy on a renewed
-certificate instead of restarting it (enclava-labs/cap#594). The reload script
-is used only for the restricted profile; policies for other profiles carry no
-marker and allow the restart script.
+An agent policy with `# enclava-cap-tenant-ingress: reload-v1` directly after
+the volume layout marker allows the tenant-ingress wrapper that reloads Caddy
+on a renewed certificate instead of restarting it (enclava-labs/cap#594). It is
+valid only with broker TLS mode and the restricted profile.
 
-- Set it only after every CAP API served by this signing service runs a build
-  containing the CAP side of that change. Older builds render the restart
-  script, which the marked policy does not allow.
+The variant belongs to the signed artifact. When CAP has the policy of a
+submitted artifact regenerated, `/agent-policy` and `/sign` take
+`tenant_ingress_reload` (`true` or `false`) and generate that variant whatever
+this service's environment says; `true` outside the valid mode and profile is
+refused with `tenant_ingress_reload_not_supported`. `enclava-policy-artifact`
+honours the same field in its request file.
+
+`TENANT_INGRESS_RELOAD_MARKER=1` (read by the service and by
+`enclava-policy-artifact`) is only the default for new policies, used when the
+request states no variant.
+
+- Before setting it, **every CAP instance** served by this signing service must
+  run a release that states the artifact's variant in `tenant_ingress_reload`.
+  A release that only renders the reload script is not enough: it asks for no
+  variant, so it rejects artifacts signed with the other setting. Order: first
+  the signing service and all CAP instances, then the setting.
+- After that the setting can be switched at any time: artifacts already signed
+  keep their variant.
 - After marked deployments exist, rolling CAP back below that build breaks
-  their re-renders. Rollback builds must keep marker support.
+  their re-renders, and rolling this service back to a build that ignores
+  `tenant_ingress_reload` rejects them unless the setting matches. Rollback
+  builds must keep both.
 - Existing apps get the new behaviour at their next signed deployment.
 - Unmarked policies stay valid. Unsetting the variable returns new policies to
   the restart script and leaves already signed ones as they are.
